@@ -20,7 +20,7 @@ use smithay::{
             gbm::{GbmAllocator, GbmBufferFlags, GbmDevice},
         },
         drm::{
-            DrmDevice, DrmDeviceFd, DrmEvent, DrmNode,
+            DrmDevice, DrmDeviceFd, DrmEvent, DrmNode, VrrSupport,
             compositor::{DrmCompositor, FrameFlags},
             exporter::gbm::GbmFramebufferExporter,
         },
@@ -79,8 +79,12 @@ struct DrmApp {
     phys_size: Size<i32, Physical>,
     vblank_pending: bool,
     session_active: bool,
+    vrr_supported: bool,
+    vrr_enabled: bool,
     last_primary_commit: smithay::backend::renderer::utils::CommitCounter,
 }
+
+crate::delegate_vitra_xwm!(DrmApp, |a| &mut a.rt.state);
 
 pub fn run(cfg: DrmConfig<'_>) -> Result<(), Box<dyn std::error::Error>> {
     let mut event_loop: EventLoop<DrmApp> = EventLoop::try_new()?;
@@ -163,10 +167,15 @@ pub fn run(cfg: DrmConfig<'_>) -> Result<(), Box<dyn std::error::Error>> {
         drm.cursor_size(),
         Some(gbm),
     )?;
+    let vrr_supported = matches!(compositor.vrr_supported(conn_handle), Ok(VrrSupport::Supported));
+    if vrr_supported {
+        info!("DRM: display supports VRR (auto-enabled for fullscreen games!)");
+    }
 
-    // 5. Initialize shared Vitra runtime, DMA-BUF, and NVIDIA explicit sync!
+    // 5. Initialize shared Vitra runtime, v4 DMA-BUF feedback, and kernel-eventfd explicit sync!
     let (sys, initial_volume) = SystemBridge::start();
     let (dbus, dbus_rx) = DbusHandle::start(cfg.replace_notifications);
+    let enable_xwayland = cfg.enable_xwayland || cfg.config.general.xwayland;
     let mut state = VitraState::new(
         dh.clone(),
         socket_name.clone(),
@@ -178,7 +187,7 @@ pub fn run(cfg: DrmConfig<'_>) -> Result<(), Box<dyn std::error::Error>> {
         cfg.config,
         cfg.config_path.clone(),
     );
-    state.init_dmabuf(&renderer);
+    state.init_dmabuf_with_node(&renderer, drm_node);
     state.init_explicit_sync(drm_fd);
 
     let ipc_server = VitraRuntime::register_common_sources(
@@ -194,6 +203,12 @@ pub fn run(cfg: DrmConfig<'_>) -> Result<(), Box<dyn std::error::Error>> {
         state.ipc_socket_path = Some(srv.path.clone());
     }
 
+    if enable_xwayland {
+        crate::xwayland::spawn_native_xwayland(&dh, event_loop.handle(), |a: &mut DrmApp| {
+            &mut a.rt.state
+        });
+    }
+
     let mut rt = VitraRuntime::init(
         display,
         state,
@@ -201,7 +216,6 @@ pub fn run(cfg: DrmConfig<'_>) -> Result<(), Box<dyn std::error::Error>> {
         cfg.wallpaper_path,
         sys,
         dbus,
-        cfg.enable_xwayland,
     )?;
     rt.ipc_server = ipc_server;
     rt.state.exec_startup_commands();
@@ -294,6 +308,8 @@ pub fn run(cfg: DrmConfig<'_>) -> Result<(), Box<dyn std::error::Error>> {
         phys_size,
         vblank_pending: false,
         session_active: true,
+        vrr_supported,
+        vrr_enabled: false,
         last_primary_commit: smithay::backend::renderer::utils::CommitCounter::default(),
     };
 
@@ -303,6 +319,27 @@ pub fn run(cfg: DrmConfig<'_>) -> Result<(), Box<dyn std::error::Error>> {
 
     let mut animating = false;
     while app.rt.state.running {
+        // Register any newly created NVIDIA explicit-sync kernel eventfd sources on calloop!
+        if !app.rt.state.pending_sync_sources.is_empty() {
+            let sources: Vec<_> = app.rt.state.pending_sync_sources.drain(..).collect();
+            for (client, src) in sources {
+                if let Err(err) = event_loop.handle().insert_source(src, move |_, _, app: &mut DrmApp| {
+                    let dh = app.rt.display.handle();
+                    if let Some(cs) = client.get_data::<crate::state::ClientState>() {
+                        cs.compositor_state.blocker_cleared(&mut app.rt.state, &dh);
+                    } else if let Some(xwl) =
+                        client.get_data::<smithay::xwayland::XWaylandClientData>()
+                    {
+                        xwl.compositor_state.blocker_cleared(&mut app.rt.state, &dh);
+                    }
+                    app.rt.state.needs_redraw = true;
+                    Ok(())
+                }) {
+                    warn!("Explicit sync: failed to register eventfd source: {err}");
+                }
+            }
+        }
+
         let timeout = if !app.session_active {
             None
         } else {
@@ -313,6 +350,17 @@ pub fn run(cfg: DrmConfig<'_>) -> Result<(), Box<dyn std::error::Error>> {
 
         if !app.session_active {
             continue;
+        }
+
+        // Auto-toggle DRM VRR (FreeSync / G-Sync) for fullscreen games!
+        if app.vrr_supported {
+            let want_vrr = app.rt.state.has_fullscreen() && !app.rt.state.shell.has_visible_overlay();
+            if want_vrr != app.vrr_enabled {
+                if app.compositor.use_vrr(want_vrr).is_ok() {
+                    app.vrr_enabled = want_vrr;
+                    info!("DRM: VRR -> {}", if want_vrr { "ON (fullscreen)" } else { "OFF" });
+                }
+            }
         }
 
         let logical_w = (app.phys_size.w as f64 / app.rt.output_scale) as f32;
@@ -381,6 +429,10 @@ fn render_drm_frame(app: &mut DrmApp) {
 
     if submitted {
         app.rt.record_drm_frame_diag(primary_redrawn, direct_scanout);
+    } else {
+        // Never leave clients (Electron/Chromium/GTK) stalled waiting on `wl_surface.frame`
+        // when `render_frame` produced an empty commit (no VBlank queued)!
+        app.rt.send_frame_callbacks();
     }
     app.rt.maybe_log_drm_perf(phys_size, direct_scanout);
 }

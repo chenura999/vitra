@@ -1,13 +1,14 @@
 //! # `vitra-shell`
 //!
-//! Built-in iOS 26 / macOS 26 Liquid Glass desktop shell for Vitra:
-//! - Adaptive top bar with draggable Liquid Glass workspace slider (`1..5`) & PipeWire volume slider
-//! - `Mod + Space` Spotlight Liquid Glass App Launcher (pure-Rust `.desktop` fuzzy search)
-//! - `Mod + C` / Top-right click Tahoe Control Center (Wi-Fi, Bluetooth, Quality, Frost, Volume)
-//! - Interactive liquid-merging (`smin`) bottom Dock
+//! Built-in Liquid Glass desktop shell for Vitra (Hyprland-style tiling WM + native
+//! `rust-glass` optical widgets — zero macOS Dock clutter):
+//! - Minimal adaptive top bar with **dynamic Liquid Glass workspace slider** (`[1]` -> `[1, 2]` -> `[1, 2, 4]`),
+//!   prominent **Time** + active window/media pill, and PipeWire volume slider
+//! - `Mod + Space` Liquid Glass App Launcher (pure-Rust `.desktop` fuzzy search)
+//! - `Mod + C` / Top-right click Liquid Glass Control Center (Wi-Fi, Bluetooth, Quality, Frost, Volume, Media)
+//! - Liquid Glass D-Bus Notification Toasts, Volume/Frost OSD, Desktop Context Menu, and Session Power Sheet
 
 pub mod control_center;
-pub mod dock;
 pub mod launcher;
 pub mod notifications;
 pub mod widgets;
@@ -23,7 +24,6 @@ use vitra_layout::{WindowPlacement, WorkspaceSummary};
 pub use control_center::{
     CONTROL_CENTER_GLASS_ID, ControlAction, ControlCenter, MediaStatus, SystemStatus,
 };
-pub use dock::{DOCK_GLASS_ID, DockAction, LiquidDock};
 pub use launcher::{AppLauncher, LAUNCHER_GLASS_ID};
 pub use notifications::{IncomingNotification, NOTIF_BASE_GLASS_ID, NotificationCenter};
 pub use widgets::{LiquidSegmented, LiquidSlider};
@@ -36,9 +36,11 @@ pub const CONTEXT_MENU_GLASS_ID: u64 = 24;
 pub const POWER_DIALOG_GLASS_ID: u64 = 25;
 pub const OSD_GLASS_ID: u64 = 26;
 
+const WS_LABELS: [&str; 9] = ["1", "2", "3", "4", "5", "6", "7", "8", "9"];
+
 const DESKTOP_MENU_ITEMS: [MenuEntry; 6] = [
     MenuEntry { label: "New Terminal", shortcut: "Mod+Enter", destructive: false, divider_before: false },
-    MenuEntry { label: "Spotlight Apps", shortcut: "Mod+Space", destructive: false, divider_before: false },
+    MenuEntry { label: "App Launcher", shortcut: "Mod+Space", destructive: false, divider_before: false },
     MenuEntry { label: "Control Center", shortcut: "Mod+C", destructive: false, divider_before: false },
     MenuEntry { label: "Optical Lens Card", shortcut: "Mod+G", destructive: false, divider_before: true },
     MenuEntry { label: "Test Notification", shortcut: "Mod+N", destructive: false, divider_before: false },
@@ -115,14 +117,13 @@ pub struct ShellSnapshot<'a> {
     pub right_darkness: f32,
     pub launcher_darkness: f32,
     pub cc_darkness: f32,
-    pub dock_darkness: f32,
 }
 
 /// Two-pass render output from [`LiquidShell::build_frame`].
 pub struct ShellFrame<'a> {
-    /// Pass 1: Base Liquid Glass surfaces (Top Bar, Dock, Launcher, Control Center, Lens Card).
+    /// Pass 1: Base Liquid Glass surfaces (Top Bar, Launcher, Control Center, Toasts, Lens Card).
     pub base_glass: &'a [Glass],
-    /// Pass 1 UI: Focus ring, labels, tracks, tiles, launcher rows, dock badges.
+    /// Pass 1 UI: Focus ring, labels, tracks, tiles, launcher rows, notifications.
     pub base_ui: &'a [UiCmd],
     /// Pass 2 (empty at rest = 0 GPU cost!): Raised `Material::BLOB` / `Material::LENS` droplets
     /// rendered ON TOP OF labels & slider tracks so they visibly bend & refract underneath!
@@ -132,10 +133,11 @@ pub struct ShellFrame<'a> {
 /// Interactive Liquid Glass desktop shell state.
 pub struct LiquidShell {
     ws_slider: LiquidSegmented,
+    visible_ws: Vec<u8>,
+    ws_bar_w: Spring,
     vol_slider: LiquidSlider,
     launcher: AppLauncher,
     control_center: ControlCenter,
-    dock: LiquidDock,
     notifications: NotificationCenter,
     context_menu: LiquidMenu,
     power_dialog: LiquidDialog<4>,
@@ -158,6 +160,7 @@ pub struct LiquidShell {
     base_ui_buf: Vec<UiCmd>,
     lens_glass_buf: Vec<Glass>,
     clock_cache: String,
+    date_clock_cache: String,
     last_clock_min: i64,
 }
 
@@ -165,15 +168,17 @@ impl LiquidShell {
     pub fn new(output_w: f32, output_h: f32, initial_volume: f32, initial_frost: f32) -> Self {
         let card_size = vec2(320.0, 190.0);
         let card_pos = vec2((output_w - card_size.x) * 0.72, (output_h - card_size.y) * 0.42);
-        let left_r = Self::left_bar_rect();
+        let init_ws_w = Self::ws_bar_target_width(1);
+        let left_r = Self::left_bar_rect_for_width(init_ws_w);
         let vol_r = Self::volume_track_rect(output_w);
 
         let mut s = Self {
-            ws_slider: LiquidSegmented::new(5, 0, left_r),
+            ws_slider: LiquidSegmented::new(1, 0, left_r),
+            visible_ws: vec![1],
+            ws_bar_w: Spring::new(init_ws_w),
             vol_slider: LiquidSlider::new(initial_volume, vol_r),
             launcher: AppLauncher::new(),
             control_center: ControlCenter::new(initial_volume, initial_frost, output_w),
-            dock: LiquidDock::new(output_w),
             notifications: NotificationCenter::new(),
             context_menu: LiquidMenu::new(),
             power_dialog: LiquidDialog::new(),
@@ -189,10 +194,11 @@ impl LiquidShell {
             pointer_down: false,
             card_glow: Spring::new(0.0),
             card_glow_target: 0.0,
-            base_glass_buf: Vec::with_capacity(16),
-            base_ui_buf: Vec::with_capacity(192),
+            base_glass_buf: Vec::with_capacity(14),
+            base_ui_buf: Vec::with_capacity(160),
             lens_glass_buf: Vec::with_capacity(6),
             clock_cache: String::with_capacity(8),
+            date_clock_cache: String::with_capacity(20),
             last_clock_min: -1,
         };
         s.refresh_clock();
@@ -332,9 +338,51 @@ impl LiquidShell {
         self.card_preset = preset;
     }
 
+    /// Synchronizes the dynamic Hyprland-style workspace list (`[1]`, `[1, 2]`, `[1, 2, 4]`, …):
+    /// always sorted ascending, showing the active workspace plus every occupied workspace.
+    pub fn sync_workspaces(&mut self, workspaces: &[WorkspaceSummary; 9], active_ws: u8) {
+        self.visible_ws.clear();
+        let active = active_ws.clamp(1, 9);
+        for ws in workspaces {
+            if ws.id == active || ws.window_count > 0 {
+                self.visible_ws.push(ws.id);
+            }
+        }
+        if self.visible_ws.is_empty() {
+            self.visible_ws.push(active);
+        }
+        let sel_idx = self
+            .visible_ws
+            .iter()
+            .position(|&id| id == active)
+            .unwrap_or(0);
+        let target_w = Self::ws_bar_target_width(self.visible_ws.len());
+        let bar_r = Self::left_bar_rect_for_width(target_w);
+        self.ws_slider.sync_slots(self.visible_ws.len(), sel_idx, bar_r);
+    }
+
     pub fn set_active_workspace(&mut self, ws: u8) {
-        let idx = (ws.saturating_sub(1) as usize).min(4);
-        self.ws_slider.set_selected(idx);
+        let ws = ws.clamp(1, 9);
+        if let Some(idx) = self.visible_ws.iter().position(|&id| id == ws) {
+            self.ws_slider.set_selected(idx);
+        } else {
+            self.visible_ws.push(ws);
+            self.visible_ws.sort_unstable();
+            self.visible_ws.dedup();
+            let idx = self.visible_ws.iter().position(|&id| id == ws).unwrap_or(0);
+            let target_w = Self::ws_bar_target_width(self.visible_ws.len());
+            self.ws_slider.sync_slots(
+                self.visible_ws.len(),
+                idx,
+                Self::left_bar_rect_for_width(target_w),
+            );
+        }
+    }
+
+    /// Returns the currently displayed dynamic workspace numbers (e.g. `&[1, 2, 4]`).
+    #[inline]
+    pub fn visible_workspaces(&self) -> &[u8] {
+        &self.visible_ws
     }
 
     pub fn launcher_push_char(&mut self, ch: char) {
@@ -391,6 +439,7 @@ impl LiquidShell {
     }
 
     pub fn refresh_clock(&mut self) -> bool {
+        const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
         let now_secs = unsafe { libc::time(std::ptr::null_mut()) };
         let minute = now_secs / 60;
         if minute == self.last_clock_min {
@@ -399,20 +448,29 @@ impl LiquidShell {
         self.last_clock_min = minute;
         let mut tm: libc::tm = unsafe { std::mem::zeroed() };
         unsafe { libc::localtime_r(&now_secs, &mut tm) };
+        let wd = WEEKDAYS[(tm.tm_wday as usize).min(6)];
         self.clock_cache.clear();
+        self.date_clock_cache.clear();
         use std::fmt::Write;
         let _ = write!(self.clock_cache, "{:02}:{:02}", tm.tm_hour, tm.tm_min);
+        let _ = write!(
+            self.date_clock_cache,
+            "{wd} {:02}  ·  {:02}:{:02}",
+            tm.tm_mday, tm.tm_hour, tm.tm_min
+        );
         true
     }
 
     /// Steps all exact analytic springs & droplet physics. Returns `true` while animating.
     pub fn tick(&mut self, output_w: f32, output_h: f32, has_media: bool, dt: f32) -> bool {
         let mut active = false;
-        active |= self.ws_slider.tick(Self::left_bar_rect(), dt);
+        let target_ws_w = Self::ws_bar_target_width(self.visible_ws.len());
+        active |= self.ws_bar_w.step(target_ws_w, Tuning::new(0.24, 0.86), dt);
+        let left_r = self.left_bar_rect();
+        active |= self.ws_slider.tick(left_r, dt);
         active |= self.vol_slider.tick(Self::volume_track_rect(output_w), dt);
         active |= self.launcher.tick(dt);
         active |= self.control_center.tick(output_w, dt);
-        active |= self.dock.tick(dt);
         active |= self.context_menu.tick(&DESKTOP_MENU_ITEMS, output_w, output_h, dt);
         active |= self.power_dialog.tick(self.pointer, output_w, output_h, dt);
         active |= self.osd.tick(dt);
@@ -439,10 +497,14 @@ impl LiquidShell {
             return (true, None);
         }
 
-        // 1. Workspace Liquid Glass slider (`1..5`).
-        let (ws_dirty, ws_changed) = self.ws_slider.on_motion(pos, Self::left_bar_rect());
+        // 1. Dynamic Workspace Liquid Glass slider (`[1]`, `[1, 2]`, `[1, 2, 4]`, …).
+        let left_r = self.left_bar_rect();
+        let (ws_dirty, ws_changed) = self.ws_slider.on_motion(pos, left_r);
         if ws_dirty {
-            return (true, ws_changed.map(|idx| ShellAction::SwitchWorkspace((idx + 1) as u8)));
+            let act = ws_changed
+                .and_then(|idx| self.visible_ws.get(idx).copied())
+                .map(ShellAction::SwitchWorkspace);
+            return (true, act);
         }
 
         // 2. Top-bar PipeWire volume Liquid Glass slider.
@@ -488,11 +550,6 @@ impl LiquidShell {
                 self.card_glow_target = target_glow;
                 dirty = true;
             }
-        }
-
-        // 6. Interactive Liquid-Merging Dock hover.
-        if self.dock.on_motion(pos, output_w, output_h) {
-            dirty = true;
         }
 
         (dirty, None)
@@ -581,10 +638,13 @@ impl LiquidShell {
         }
 
         if !mod_held || !pressed {
-            // 2. Top-left workspace Liquid Glass slider (`1..5`).
-            let (ws_consumed, ws_changed) = self.ws_slider.on_button(pressed, p, Self::left_bar_rect());
+            // 2. Top-left dynamic workspace Liquid Glass slider.
+            let left_r = self.left_bar_rect();
+            let (ws_consumed, ws_changed) = self.ws_slider.on_button(pressed, p, left_r);
             if ws_consumed {
-                let act = ws_changed.map(|idx| ShellAction::SwitchWorkspace((idx + 1) as u8));
+                let act = ws_changed
+                    .and_then(|idx| self.visible_ws.get(idx).copied())
+                    .map(ShellAction::SwitchWorkspace);
                 return (true, true, act);
             }
 
@@ -608,31 +668,12 @@ impl LiquidShell {
                 self.toggle_control_center();
                 return (true, true, None);
             }
-            // 5. Center bar click opens Spotlight Launcher.
+            // 5. Center bar click opens Liquid Glass App Launcher.
             if Self::center_bar_rect(output_w).contains(p) {
                 self.toggle_launcher();
                 return (true, true, None);
             }
-            // 6. Interactive Dock icons.
-            if let Some(dock_act) = self.dock.on_click(p, output_w, output_h) {
-                let act = match dock_act {
-                    DockAction::ToggleLauncher => {
-                        self.toggle_launcher();
-                        None
-                    }
-                    DockAction::SpawnTerminal => Some(ShellAction::SpawnTerminal),
-                    DockAction::ToggleControlCenter => {
-                        self.toggle_control_center();
-                        None
-                    }
-                    DockAction::ToggleLensCard => {
-                        self.toggle_lens_card();
-                        None
-                    }
-                };
-                return (true, true, act);
-            }
-            // 7. Draggable optical lens card.
+            // 6. Draggable optical lens card.
             if self.show_lens_card && self.card_rect().contains(p) {
                 self.dragging_card = true;
                 self.drag_offset = p - self.card_pos;
@@ -651,6 +692,22 @@ impl LiquidShell {
     /// Handles mouse wheel scrolling. Returns `(consumed, Option<ShellAction>)`.
     pub fn on_pointer_scroll(&mut self, delta_y: f32, output_w: f32) -> (bool, Option<ShellAction>) {
         if self.launcher.on_scroll(delta_y) {
+            return (true, None);
+        }
+        // Scroll wheel on dynamic workspace capsule cycles active workspaces smoothly!
+        if self.left_bar_rect().expand(4.0).contains(self.pointer) && self.visible_ws.len() > 1 {
+            let cur = self.ws_slider.selected();
+            let next = if delta_y > 0.0 {
+                (cur + 1).min(self.visible_ws.len() - 1)
+            } else if delta_y < 0.0 {
+                cur.saturating_sub(1)
+            } else {
+                cur
+            };
+            if next != cur {
+                self.ws_slider.set_selected(next);
+                return (true, Some(ShellAction::SwitchWorkspace(self.visible_ws[next])));
+            }
             return (true, None);
         }
         if let Some(next) = self
@@ -695,8 +752,19 @@ impl LiquidShell {
     const BAR_Y: f32 = 10.0;
     const BAR_H: f32 = 32.0;
 
-    fn left_bar_rect() -> Rect {
-        Rect::from_min_size(vec2(14.0, Self::BAR_Y), vec2(174.0, Self::BAR_H))
+    #[inline]
+    fn ws_bar_target_width(count: usize) -> f32 {
+        8.0 + count.clamp(1, 9) as f32 * 34.0
+    }
+
+    #[inline]
+    fn left_bar_rect_for_width(width: f32) -> Rect {
+        Rect::from_min_size(vec2(14.0, Self::BAR_Y), vec2(width.max(42.0), Self::BAR_H))
+    }
+
+    #[inline]
+    fn left_bar_rect(&self) -> Rect {
+        Self::left_bar_rect_for_width(self.ws_bar_w.value)
     }
 
     fn center_bar_rect(output_w: f32) -> Rect {
@@ -731,6 +799,7 @@ impl LiquidShell {
         self.base_ui_buf.clear();
         self.lens_glass_buf.clear();
         self.refresh_clock();
+        self.sync_workspaces(&snap.workspaces, snap.active_workspace);
 
         let w = snap.output_w;
         let h = snap.output_h;
@@ -755,42 +824,45 @@ impl LiquidShell {
                 }
             }
 
-            // 1. Left Top Bar Pill: Draggable Liquid Glass Workspace Slider (`1..5`).
-            let ws_labels = ["1", "2", "3", "4", "5"];
-            let ws_occupied = [
-                snap.workspaces[0].window_count > 0,
-                snap.workspaces[1].window_count > 0,
-                snap.workspaces[2].window_count > 0,
-                snap.workspaces[3].window_count > 0,
-                snap.workspaces[4].window_count > 0,
-            ];
+            // 1. Left Top Bar Pill: Dynamic Hyprland-style Liquid Glass Workspace Slider
+            //    (starts at `[1]`, expands dynamically to `[1, 2]`, `[1, 2, 4]`, etc.).
+            let mut ws_labels = ["1"; 9];
+            let mut ws_occupied = [false; 9];
+            let count = self.visible_ws.len().min(9);
+            for (slot, &ws_id) in self.visible_ws.iter().take(count).enumerate() {
+                let idx = (ws_id.saturating_sub(1) as usize).min(8);
+                ws_labels[slot] = WS_LABELS[idx];
+                ws_occupied[slot] = snap.workspaces[idx].window_count > 0;
+            }
+            let left_r = self.left_bar_rect();
             self.ws_slider.emit(
                 BAR_ID_LEFT,
-                Self::left_bar_rect(),
+                left_r,
                 snap.left_darkness,
-                &ws_labels,
-                &ws_occupied,
+                &ws_labels[..count],
+                &ws_occupied[..count],
                 &mut self.base_glass_buf,
                 &mut self.base_ui_buf,
                 &mut self.lens_glass_buf,
             );
 
-            // 2. Center Top Bar Pill: Active window title (or live playing track!) + live clock.
+            // 2. Center Top Bar Pill: Prominent Time + Active Window / Live Playing Media.
             let center_r = Self::center_bar_rect(w);
             self.base_glass_buf
                 .push(Glass::new(center_r, Corner::Capsule, Material::REGULAR).id(BAR_ID_CENTER));
-            let title_str = if snap.media.playing && !snap.media.title.is_empty() {
-                format!("♪ {}", truncate_chars(&snap.media.title, 18))
-            } else if snap.active_title.is_empty() {
-                format!("Vitra  ·  {}+Space", snap.mod_label)
-            } else {
-                truncate_chars(snap.active_title, 20)
-            };
+            let center_text: std::borrow::Cow<'static, str> =
+                if snap.media.playing && !snap.media.title.is_empty() {
+                    format!("{}  ·  ♪ {}", self.clock_cache, truncate_chars(&snap.media.title, 18)).into()
+                } else if !snap.active_title.is_empty() {
+                    format!("{}  ·  {}", self.clock_cache, truncate_chars(snap.active_title, 22)).into()
+                } else {
+                    self.date_clock_cache.clone().into()
+                };
             self.base_ui_buf.push(UiCmd::Text {
-                text: format!("{title_str}   ·   {}", self.clock_cache).into(),
+                text: center_text,
                 pos: center_r.center(),
                 size: 12.5,
-                color: Self::ink(snap.center_darkness, 0.94),
+                color: Self::ink(snap.center_darkness, 0.95),
                 align: TextAlign::Center,
             });
 
@@ -838,23 +910,9 @@ impl LiquidShell {
                 color: Self::ink(snap.right_darkness, 0.95),
                 align: TextAlign::Center,
             });
-
-            // 4. Interactive Liquid-Merging Bottom Dock (`smin` fusion).
-            let active_windows: usize = snap.workspaces.iter().map(|ws| ws.window_count).sum();
-            self.dock.emit(
-                w,
-                h,
-                snap.dock_darkness,
-                active_windows,
-                self.launcher.is_open(),
-                self.control_center.is_open(),
-                self.show_lens_card,
-                &mut self.base_glass_buf,
-                &mut self.base_ui_buf,
-            );
         }
 
-        // 5. Optional draggable Liquid Glass Optical Lens Card (`Mod + G`).
+        // 4. Optional draggable Liquid Glass Optical Lens Card (`Mod + G`).
         if self.show_lens_card {
             let cr = self.card_rect();
             let mut card = Glass::new(cr, Corner::Radius(28.0), self.card_preset.material())
@@ -881,7 +939,7 @@ impl LiquidShell {
             });
         }
 
-        // 6. Tahoe Liquid Glass Control Center Popover (`Mod + C`).
+        // 5. Liquid Glass Control Center Popover (`Mod + C`).
         if self.control_center.is_visible() {
             self.control_center
                 .sync_toggles(snap.system.wifi_on, snap.system.bt_on, self.show_lens_card);
@@ -898,7 +956,7 @@ impl LiquidShell {
             );
         }
 
-        // 7. Native Liquid Glass Notification Toasts (stacked cleanly on top-right).
+        // 6. Native Liquid Glass Notification Toasts (stacked cleanly on top-right).
         if !self.notifications.is_empty() {
             self.notifications.emit(
                 w,
@@ -908,7 +966,7 @@ impl LiquidShell {
             );
         }
 
-        // 8. Spotlight Liquid Glass App Launcher (`Mod + Space`).
+        // 7. Liquid Glass App Launcher (`Mod + Space`).
         if self.launcher.is_visible() {
             self.launcher.emit(
                 w,
@@ -919,7 +977,7 @@ impl LiquidShell {
             );
         }
 
-        // 9. Right-click Native Tahoe Desktop Context Menu.
+        // 8. Right-click Liquid Glass Desktop Context Menu.
         if self.context_menu.is_visible() {
             self.context_menu.emit(
                 CONTEXT_MENU_GLASS_ID,
@@ -932,19 +990,19 @@ impl LiquidShell {
             );
         }
 
-        // 10. Floating Tahoe Liquid Glass Volume / Frost OSD HUD.
+        // 9. Floating Liquid Glass Volume / Frost OSD HUD.
         if self.osd.is_visible() {
             self.osd.emit(
                 OSD_GLASS_ID,
                 w,
                 h,
-                snap.dock_darkness,
+                snap.center_darkness,
                 &mut self.base_glass_buf,
                 &mut self.base_ui_buf,
             );
         }
 
-        // 11. Centered macOS Power & Session Modal Sheet (`Mod + Shift + E`).
+        // 10. Centered Liquid Glass Power & Session Modal Sheet (`Mod + Shift + E`).
         if self.power_dialog.is_visible() {
             self.power_dialog.emit(
                 POWER_DIALOG_GLASS_ID,
@@ -981,5 +1039,38 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
         format!("{head}…")
     } else {
         head
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty_ws_summaries() -> [WorkspaceSummary; 9] {
+        std::array::from_fn(|i| WorkspaceSummary {
+            id: (i + 1) as u8,
+            window_count: 0,
+            active: i == 0,
+        })
+    }
+
+    #[test]
+    fn dynamic_workspaces_expand_and_contract_sorted() {
+        let mut shell = LiquidShell::new(1920.0, 1080.0, 0.5, 0.5);
+        assert_eq!(shell.visible_workspaces(), &[1]);
+
+        let mut ws = empty_ws_summaries();
+        ws[0].window_count = 1;
+        ws[1].window_count = 1;
+        ws[3].window_count = 2;
+        ws[0].active = false;
+        ws[1].active = true;
+        shell.sync_workspaces(&ws, 2);
+        assert_eq!(shell.visible_workspaces(), &[1, 2, 4]);
+
+        // Emptying ws 4 contracts the bar cleanly to `[1, 2]`.
+        ws[3].window_count = 0;
+        shell.sync_workspaces(&ws, 2);
+        assert_eq!(shell.visible_workspaces(), &[1, 2]);
     }
 }

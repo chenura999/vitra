@@ -14,6 +14,7 @@ mod runtime;
 mod screencopy;
 mod state;
 mod wallpaper;
+mod xwayland;
 
 use std::path::{Path, PathBuf};
 
@@ -121,6 +122,8 @@ struct WinitApp {
     backend: WinitGraphicsBackend<GlowRenderer>,
 }
 
+delegate_vitra_xwm!(WinitApp, |a| &mut a.rt.state);
+
 fn run_winit(
     comp_mod: CompMod,
     spawn_on_start: bool,
@@ -162,6 +165,7 @@ fn run_winit(
 
     let (sys, initial_volume) = SystemBridge::start();
     let (dbus, dbus_rx) = DbusHandle::start(replace_notifications);
+    let enable_xwayland = enable_xwayland || config.general.xwayland;
     let mut state = VitraState::new(
         dh.clone(),
         socket_name.clone(),
@@ -188,6 +192,12 @@ fn run_winit(
         state.ipc_socket_path = Some(srv.path.clone());
     }
 
+    if enable_xwayland {
+        xwayland::spawn_native_xwayland(&dh, event_loop.handle(), |a: &mut WinitApp| {
+            &mut a.rt.state
+        });
+    }
+
     let mut rt = VitraRuntime::init(
         display,
         state,
@@ -195,7 +205,6 @@ fn run_winit(
         wallpaper_path,
         sys,
         dbus,
-        enable_xwayland,
     )?;
     rt.ipc_server = ipc_server;
     rt.state.exec_startup_commands();
@@ -238,10 +247,10 @@ fn run_winit(
     info!("===================================================================");
     info!(" Vitra Nested (winit) running on WAYLAND_DISPLAY={socket_name}");
     info!(" Active Modifier: {m}  (bare-metal TTY auto-selects DRM + Super)");
-    info!("   App Launcher Spotlight : {m} + Space   · Control Center : {m} + C");
+    info!("   App Launcher           : {m} + Space   · Control Center : {m} + C");
     info!("   Test Liquid Toast      : {m} + N       · Spawn terminal : {m} + Enter");
     info!("   Fullscreen toggle      : {m} + F       · Floating       : {m} + V");
-    info!("   Workspace / Vol slider : Drag top-left 1..5 or top-right Volume pill");
+    info!("   Dynamic Workspaces     : Drag/scroll top-left pill or press {m} + 1..9");
     info!("   Close window / Quit    : {m} + Q       · {m} + Esc");
     info!("===================================================================");
 
@@ -319,7 +328,7 @@ OPTIONS:
   --wallpaper <path>          Custom PNG/JPEG/WebP wallpaper (aspect-cover)
   --drm-device <path>         Explicit DRM card path (e.g. /dev/dri/card2)
   --spawn                     Auto-spawn a terminal on startup
-  --xwayland                  Start xwayland-satellite for X11/Steam apps if installed
+  --xwayland                  Force native XWayland enabled (default: on via vitra.toml)
   --replace-notifications     Claim org.freedesktop.Notifications even when nested
   -h, --help                  Show this help"
     );

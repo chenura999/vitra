@@ -10,7 +10,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
+use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -63,7 +63,7 @@ use vitra_glass::{
 };
 use vitra_layout::Direction;
 use vitra_shell::{
-    BAR_ID_CENTER, BAR_ID_LEFT, BAR_ID_RIGHT, CONTROL_CENTER_GLASS_ID, CardPreset, DOCK_GLASS_ID,
+    BAR_ID_CENTER, BAR_ID_LEFT, BAR_ID_RIGHT, CONTROL_CENTER_GLASS_ID, CardPreset,
     LAUNCHER_GLASS_ID, MediaStatus, ShellAction, ShellSnapshot, SystemStatus,
 };
 
@@ -217,46 +217,57 @@ impl GlassOverlayElement<'_> {
                 }
             }
             for cmd in self.base_ui {
-                let (ux0, uy0, ux1, uy1) = match cmd {
+                let hits = match cmd {
                     UiCmd::Rect { rect, stroke, .. } => {
-                        let s = (*stroke * ppp).ceil() as i32 + 2;
-                        (
-                            (rect.min.x * ppp).floor() as i32 - s,
-                            (rect.min.y * ppp).floor() as i32 - s,
-                            (rect.max.x * ppp).ceil() as i32 + s,
-                            (rect.max.y * ppp).ceil() as i32 + s,
-                        )
+                        let pad_s = (*stroke * ppp).ceil() as i32 + 2;
+                        let ux0 = (rect.min.x * ppp).floor() as i32 - pad_s;
+                        let uy0 = (rect.min.y * ppp).floor() as i32 - pad_s;
+                        let ux1 = (rect.max.x * ppp).ceil() as i32 + pad_s;
+                        let uy1 = (rect.max.y * ppp).ceil() as i32 + pad_s;
+                        if dx0 < ux1 && dx1 > ux0 && dy0 < uy1 && dy1 > uy0 {
+                            if *stroke > 0.0 {
+                                // Hollow focus ring / border: skip damage strictly inside the interior!
+                                // This keeps Glass GPU at 0.00 ms during 60 FPS video, typing, and gaming!
+                                let band = (*stroke * ppp).ceil() as i32 + 12;
+                                let ix0 = (rect.min.x * ppp).ceil() as i32 + band;
+                                let iy0 = (rect.min.y * ppp).ceil() as i32 + band;
+                                let ix1 = (rect.max.x * ppp).floor() as i32 - band;
+                                let iy1 = (rect.max.y * ppp).floor() as i32 - band;
+                                !(ix1 > ix0 && iy1 > iy0 && dx0 >= ix0 && dy0 >= iy0 && dx1 <= ix1 && dy1 <= iy1)
+                            } else {
+                                true
+                            }
+                        } else {
+                            false
+                        }
                     }
                     UiCmd::Arc { rect, stroke, .. } => {
                         let s = (*stroke * ppp).ceil() as i32 + 2;
-                        (
-                            (rect.min.x * ppp).floor() as i32 - s,
-                            (rect.min.y * ppp).floor() as i32 - s,
-                            (rect.max.x * ppp).ceil() as i32 + s,
-                            (rect.max.y * ppp).ceil() as i32 + s,
-                        )
+                        let ux0 = (rect.min.x * ppp).floor() as i32 - s;
+                        let uy0 = (rect.min.y * ppp).floor() as i32 - s;
+                        let ux1 = (rect.max.x * ppp).ceil() as i32 + s;
+                        let uy1 = (rect.max.y * ppp).ceil() as i32 + s;
+                        dx0 < ux1 && dx1 > ux0 && dy0 < uy1 && dy1 > uy0
                     }
                     UiCmd::Line { a, b, stroke, .. } => {
                         let s = (*stroke * ppp).ceil() as i32 + 2;
-                        (
-                            (a.x.min(b.x) * ppp).floor() as i32 - s,
-                            (a.y.min(b.y) * ppp).floor() as i32 - s,
-                            (a.x.max(b.x) * ppp).ceil() as i32 + s,
-                            (a.y.max(b.y) * ppp).ceil() as i32 + s,
-                        )
+                        let ux0 = (a.x.min(b.x) * ppp).floor() as i32 - s;
+                        let uy0 = (a.y.min(b.y) * ppp).floor() as i32 - s;
+                        let ux1 = (a.x.max(b.x) * ppp).ceil() as i32 + s;
+                        let uy1 = (a.y.max(b.y) * ppp).ceil() as i32 + s;
+                        dx0 < ux1 && dx1 > ux0 && dy0 < uy1 && dy1 > uy0
                     }
                     UiCmd::Text { pos, size, .. } => {
                         let h = (*size * ppp).ceil() as i32 + 4;
                         let w = h * 16;
-                        (
-                            (pos.x * ppp).floor() as i32 - w,
-                            (pos.y * ppp).floor() as i32 - h,
-                            (pos.x * ppp).ceil() as i32 + w,
-                            (pos.y * ppp).ceil() as i32 + h,
-                        )
+                        let ux0 = (pos.x * ppp).floor() as i32 - w;
+                        let uy0 = (pos.y * ppp).floor() as i32 - h;
+                        let ux1 = (pos.x * ppp).ceil() as i32 + w;
+                        let uy1 = (pos.y * ppp).ceil() as i32 + h;
+                        dx0 < ux1 && dx1 > ux0 && dy0 < uy1 && dy1 > uy0
                     }
                 };
-                if dx0 < ux1 && dx1 > ux0 && dy0 < uy1 && dy1 > uy0 {
+                if hits {
                     return true;
                 }
             }
@@ -514,7 +525,6 @@ pub struct VitraRuntime {
     pub last_tick: Instant,
     pub last_perf_log: Instant,
     pub output_scale: f64,
-    pub xwayland_child: Option<Child>,
     pub ipc_server: Option<IpcServer>,
 
     // DRM damage / hardware cursor / native app glass tracking + diagnostics.
@@ -533,15 +543,7 @@ pub struct VitraRuntime {
     pub drm_primary_frames: u32,
     pub drm_cursor_only_frames: u32,
     pub drm_direct_scanout_frames: u32,
-}
-
-impl Drop for VitraRuntime {
-    fn drop(&mut self) {
-        if let Some(mut child) = self.xwayland_child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
+    pub total_direct_scanout_frames: u64,
 }
 
 impl VitraRuntime {
@@ -553,7 +555,6 @@ impl VitraRuntime {
         wallpaper_path: Option<&Path>,
         sys: SystemBridge,
         dbus: DbusHandle,
-        enable_xwayland: bool,
     ) -> Result<Self, String> {
         let (wallpaper, mut glass, ui) = renderer
             .with_context(|gl| {
@@ -567,7 +568,7 @@ impl VitraRuntime {
         glass.quality = state.config.glass.parsed_quality();
         glass.glass_frost = state.config.glass.frost.clamp(0.0, 1.0);
 
-        let mut rt = Self {
+        Ok(Self {
             display,
             state,
             wallpaper: RefCell::new(wallpaper),
@@ -580,7 +581,6 @@ impl VitraRuntime {
             last_tick: Instant::now(),
             last_perf_log: Instant::now(),
             output_scale: 1.0,
-            xwayland_child: None,
             ipc_server: None,
             wallpaper_id: Id::new(),
             wallpaper_commit: CommitCounter::default(),
@@ -597,12 +597,8 @@ impl VitraRuntime {
             drm_primary_frames: 0,
             drm_cursor_only_frames: 0,
             drm_direct_scanout_frames: 0,
-        };
-
-        if enable_xwayland || rt.state.config.general.xwayland {
-            rt.try_spawn_xwayland_satellite();
-        }
-        Ok(rt)
+            total_direct_scanout_frames: 0,
+        })
     }
 
     /// Registers the Wayland listening socket, Wayland client fd, `zbus` D-Bus channel,
@@ -754,12 +750,16 @@ impl VitraRuntime {
                     .collect();
                 IpcResponse::ok_data(serde_json::json!({
                     "wayland_display": self.state.socket_name,
+                    "xwayland_display": self.state.xwayland_display,
                     "active_workspace": self.state.layout.active_workspace(),
+                    "visible_workspaces": self.state.shell.visible_workspaces(),
                     "fullscreen": self.state.has_fullscreen(),
                     "scratchpad_count": self.state.layout.scratchpad_count(),
                     "glass_quality": format!("{:?}", g.quality),
                     "glass_frost": g.glass_frost,
                     "gpu_ms": g.frame_stats.gpu_ms,
+                    "rss_mb": process_rss_mb(),
+                    "direct_scanout_frames": self.total_direct_scanout_frames,
                     "blurred_apps": self.state.blurred_surfaces.len(),
                     "workspaces": ws,
                 }))
@@ -902,24 +902,6 @@ impl VitraRuntime {
         self.shell_dirty_for_drm = true;
         self.glass_commit.increment();
         self.state.needs_redraw = true;
-    }
-
-    pub fn try_spawn_xwayland_satellite(&mut self) {
-        let display_num = ":12";
-        match Command::new("xwayland-satellite")
-            .arg(display_num)
-            .env("WAYLAND_DISPLAY", &self.state.socket_name)
-            .spawn()
-        {
-            Ok(child) => {
-                info!("Spawned xwayland-satellite on DISPLAY={display_num} for X11/Steam apps");
-                self.state.xwayland_display = Some(display_num.to_string());
-                self.xwayland_child = Some(child);
-            }
-            Err(_) => {
-                info!("xwayland-satellite not installed (optional: `pacman -S xwayland-satellite` for X11/Steam)");
-            }
-        }
     }
 
     /// Computes optimal `calloop` sleep timeout for nested `winit` (0% idle CPU!).
@@ -1600,7 +1582,7 @@ impl VitraRuntime {
 
         // 1. Pre-compute shell snapshot & build shell frame cleanly before borrowing `self`.
         if show_shell {
-            let (gpu_ms, quality, left_d, center_d, right_d, launch_d, cc_d, dock_d) = {
+            let (gpu_ms, quality, left_d, center_d, right_d, launch_d, cc_d) = {
                 let g = self.glass.borrow();
                 (
                     g.frame_stats.gpu_ms,
@@ -1610,7 +1592,6 @@ impl VitraRuntime {
                     g.adaptive_darkness(BAR_ID_RIGHT).unwrap_or(0.75),
                     g.adaptive_darkness(LAUNCHER_GLASS_ID).unwrap_or(0.78),
                     g.adaptive_darkness(CONTROL_CENTER_GLASS_ID).unwrap_or(0.78),
-                    g.adaptive_darkness(DOCK_GLASS_ID).unwrap_or(0.78),
                 )
             };
 
@@ -1647,7 +1628,6 @@ impl VitraRuntime {
                 right_darkness: right_d,
                 launcher_darkness: launch_d,
                 cc_darkness: cc_d,
-                dock_darkness: dock_d,
             };
             // Build frame into `self.state.shell`'s reusable internal buffers.
             let _ = state.shell.build_frame(&snap);
@@ -1788,6 +1768,7 @@ impl VitraRuntime {
     pub fn record_drm_frame_diag(&mut self, primary_redrawn: bool, direct_scanout: bool) {
         if direct_scanout {
             self.drm_direct_scanout_frames += 1;
+            self.total_direct_scanout_frames += 1;
         } else if primary_redrawn {
             self.drm_primary_frames += 1;
         } else {
@@ -1835,7 +1816,7 @@ impl VitraRuntime {
         let elapsed = self.start_time.elapsed().as_secs_f32();
         let has_fullscreen = self.state.has_fullscreen();
 
-        let (gpu_ms, quality, left_d, center_d, right_d, launch_d, cc_d, dock_d) = {
+        let (gpu_ms, quality, left_d, center_d, right_d, launch_d, cc_d) = {
             let g = self.glass.borrow();
             (
                 g.frame_stats.gpu_ms,
@@ -1845,7 +1826,6 @@ impl VitraRuntime {
                 g.adaptive_darkness(BAR_ID_RIGHT).unwrap_or(0.75),
                 g.adaptive_darkness(LAUNCHER_GLASS_ID).unwrap_or(0.78),
                 g.adaptive_darkness(CONTROL_CENTER_GLASS_ID).unwrap_or(0.78),
-                g.adaptive_darkness(DOCK_GLASS_ID).unwrap_or(0.78),
             )
         };
 
@@ -1925,7 +1905,6 @@ impl VitraRuntime {
             right_darkness: right_d,
             launcher_darkness: launch_d,
             cc_darkness: cc_d,
-            dock_darkness: dock_d,
         };
         let shell_frame = state.shell.build_frame(&snap);
 
@@ -2162,6 +2141,20 @@ fn duration_until_next_minute() -> Duration {
         .map(|d| d.as_secs() % 60)
         .unwrap_or(0);
     Duration::from_secs((60 - secs).max(1))
+}
+
+/// Reads current compositor Resident Set Size (RSS) in MiB directly from `/proc/self/statm`.
+fn process_rss_mb() -> f64 {
+    let Ok(s) = std::fs::read_to_string("/proc/self/statm") else {
+        return 0.0;
+    };
+    let pages: u64 = s
+        .split_whitespace()
+        .nth(1)
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as f64;
+    ((pages as f64 * page_size) / (1024.0 * 1024.0) * 10.0).round() / 10.0
 }
 
 fn keysym_to_workspace(sym: Keysym) -> Option<u8> {

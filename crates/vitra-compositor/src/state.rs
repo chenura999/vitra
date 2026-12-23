@@ -17,13 +17,14 @@ use std::process::{Command, Stdio};
 use smithay::{
     backend::{
         allocator::dmabuf::Dmabuf,
-        drm::DrmDeviceFd,
-        renderer::glow::GlowRenderer,
+        drm::{DrmDeviceFd, DrmNode},
+        renderer::{glow::GlowRenderer, sync::Fence},
     },
     delegate_compositor, delegate_cursor_shape, delegate_data_device, delegate_dmabuf,
     delegate_drm_syncobj, delegate_fractional_scale, delegate_output, delegate_pointer_constraints,
     delegate_primary_selection, delegate_relative_pointer, delegate_seat, delegate_shm,
     delegate_viewporter, delegate_xdg_activation, delegate_xdg_decoration, delegate_xdg_shell,
+    delegate_xwayland_shell,
     desktop::{
         PopupKeyboardGrab, PopupKind, PopupManager, PopupPointerGrab, PopupUngrabStrategy, Space,
         Window, find_popup_root_surface, get_popup_toplevel_coords,
@@ -49,12 +50,17 @@ use smithay::{
     wayland::{
         buffer::BufferHandler,
         compositor::{
-            CompositorClientState, CompositorHandler, CompositorState, get_parent,
-            is_sync_subsurface, with_states,
+            CompositorClientState, CompositorHandler, CompositorState, add_blocker,
+            add_pre_commit_hook, get_parent, is_sync_subsurface, with_states,
         },
         cursor_shape::CursorShapeManagerState,
-        dmabuf::{DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier},
-        drm_syncobj::{DrmSyncobjHandler, DrmSyncobjState},
+        dmabuf::{
+            DmabufFeedbackBuilder, DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier,
+        },
+        drm_syncobj::{
+            DrmSyncPointSource, DrmSyncobjCachedState, DrmSyncobjHandler, DrmSyncobjState,
+            supports_syncobj_eventfd,
+        },
         fractional_scale::{
             FractionalScaleHandler, FractionalScaleManagerState, with_fractional_scale,
         },
@@ -80,7 +86,9 @@ use smithay::{
         xdg_activation::{
             XdgActivationHandler, XdgActivationState, XdgActivationToken, XdgActivationTokenData,
         },
+        xwayland_shell::{XWaylandShellHandler, XWaylandShellState},
     },
+    xwayland::{X11Surface, X11Wm, XWaylandClientData, XwmHandler, xwm::{Reorder, ResizeEdge, WmWindowProperty, X11Window, XwmId}},
 };
 use tracing::{info, warn};
 use vitra_glass::{Spring2d, Tuning, vec2};
@@ -158,6 +166,8 @@ pub struct VitraState {
     pub relative_pointer_state: RelativePointerManagerState,
     #[allow(dead_code)]
     pub pointer_constraints_state: PointerConstraintsState,
+    pub xwayland_shell_state: XWaylandShellState,
+    pub xwm: Option<X11Wm>,
     #[allow(dead_code)]
     pub blur_manager_global: GlobalId,
     #[allow(dead_code)]
@@ -166,6 +176,10 @@ pub struct VitraState {
     pub blurred_surfaces: HashSet<ObjectId>,
     pub pending_screencopies: Vec<PendingScreencopy>,
     pub pending_screenshots: Vec<PathBuf>,
+    /// Pending explicit-sync `(Client, DrmSyncPointSource)` eventfds to register on `calloop`!
+    pub pending_sync_sources: Vec<(Client, DrmSyncPointSource)>,
+    /// Unmanaged X11 override-redirect windows (tooltips, dropdown menus, Wine/Steam popups).
+    pub override_redirect_windows: Vec<Window>,
 
     pub seat: Seat<Self>,
     pub space: Space<Window>,
@@ -183,11 +197,11 @@ pub struct VitraState {
     pub shell: LiquidShell,
 
     /// Bidirectional tracking between `vitra-layout::WindowId` and Smithay `Window`.
-    windows: HashMap<WindowId, Window>,
+    pub(crate) windows: HashMap<WindowId, Window>,
     window_springs: HashMap<WindowId, Spring2d>,
     rules_applied: HashSet<WindowId>,
     last_configured: HashMap<WindowId, (LayoutRect, bool, bool, bool)>,
-    next_window_id: u64,
+    pub(crate) next_window_id: u64,
     pub cached_placements: Vec<WindowPlacement>,
     pub focused_title_cache: String,
 
@@ -234,6 +248,7 @@ impl VitraState {
         let cursor_shape_state = CursorShapeManagerState::new::<Self>(&display_handle);
         let relative_pointer_state = RelativePointerManagerState::new::<Self>(&display_handle);
         let pointer_constraints_state = PointerConstraintsState::new::<Self>(&display_handle);
+        let xwayland_shell_state = XWaylandShellState::new::<Self>(&display_handle);
         let blur_manager_global = display_handle.create_global::<
             Self,
             wayland_protocols_plasma::blur::server::org_kde_kwin_blur_manager::OrgKdeKwinBlurManager,
@@ -273,11 +288,15 @@ impl VitraState {
             cursor_shape_state,
             relative_pointer_state,
             pointer_constraints_state,
+            xwayland_shell_state,
+            xwm: None,
             blur_manager_global,
             screencopy_global,
             blurred_surfaces: HashSet::new(),
             pending_screencopies: Vec::new(),
             pending_screenshots: Vec::new(),
+            pending_sync_sources: Vec::new(),
+            override_redirect_windows: Vec::new(),
             seat,
             space,
             popups: PopupManager::default(),
@@ -317,10 +336,76 @@ impl VitraState {
         self.dmabuf_global = Some(global);
     }
 
-    /// Advertises `wp_linux_drm_syncobj_manager_v1` (explicit sync) for flicker-free NVIDIA clients.
+    /// Advertises `zwp_linux_dmabuf_v1` v4 with explicit `DmabufFeedback` `main_device`
+    /// so hybrid iGPU/dGPU clients (Electron, Chromium, Vulkan, Wine) allocate buffers on
+    /// the exact GPU driving the display!
+    pub fn init_dmabuf_with_node(&mut self, renderer: &GlowRenderer, drm_node: Option<DrmNode>) {
+        let formats = smithay::backend::renderer::ImportDma::dmabuf_formats(renderer);
+        if let Some(node) = drm_node {
+            let render_node = node
+                .node_with_type(smithay::backend::drm::NodeType::Render)
+                .and_then(|r| r.ok())
+                .unwrap_or(node);
+            if let Ok(feedback) = DmabufFeedbackBuilder::new(render_node.dev_id(), formats.clone()).build() {
+                let global = self
+                    .dmabuf_state
+                    .create_global_with_default_feedback::<Self>(&self.display_handle, &feedback);
+                self.dmabuf_global = Some(global);
+                info!("Wayland: advertised zwp_linux_dmabuf_v1 v4 feedback (main_device={render_node})");
+                return;
+            }
+        }
+        self.init_dmabuf(renderer);
+    }
+
+    /// Advertises `wp_linux_drm_syncobj_manager_v1` (explicit sync) ONLY when the kernel
+    /// DRM driver supports `syncobj_eventfd` (paired with `DrmSyncPointBlocker` in `new_surface`).
     pub fn init_explicit_sync(&mut self, drm_fd: DrmDeviceFd) {
-        self.drm_syncobj_state = Some(DrmSyncobjState::new::<Self>(&self.display_handle, drm_fd));
-        info!("Wayland: advertised wp_linux_drm_syncobj_manager_v1 (NVIDIA explicit sync)");
+        if supports_syncobj_eventfd(&drm_fd) {
+            self.drm_syncobj_state = Some(DrmSyncobjState::new::<Self>(&self.display_handle, drm_fd));
+            info!("Wayland: advertised wp_linux_drm_syncobj_manager_v1 (kernel eventfd explicit sync)");
+        } else {
+            warn!("DRM device lacks syncobj_eventfd; keeping implicit DMA-BUF sync");
+        }
+    }
+
+    pub fn output_logical_size(&self) -> (i32, i32) {
+        let mode = self.output.current_mode().map(|m| m.size).unwrap_or((1920, 1080).into());
+        let scale = self.output.current_scale().fractional_scale();
+        (
+            (mode.w as f64 / scale).round() as i32,
+            (mode.h as f64 / scale).round() as i32,
+        )
+    }
+
+    /// Extracts the underlying `WlSurface` for both Wayland `xdg_toplevel` and XWayland `X11Surface` windows.
+    #[inline]
+    pub fn window_wl_surface(win: &Window) -> Option<WlSurface> {
+        if let Some(tl) = win.toplevel() {
+            Some(tl.wl_surface().clone())
+        } else if let Some(x11) = win.x11_surface() {
+            x11.wl_surface()
+        } else {
+            None
+        }
+    }
+
+    /// Cleanly removes a managed Wayland or X11 window from `Space`, layout, and caches.
+    pub fn remove_managed_window(&mut self, id: WindowId) {
+        if let Some(win) = self.windows.remove(&id) {
+            if let Some(surf) = Self::window_wl_surface(&win) {
+                self.blurred_surfaces.remove(&surf.id());
+            }
+            self.space.unmap_elem(&win);
+        }
+        self.window_springs.remove(&id);
+        self.rules_applied.remove(&id);
+        self.last_configured.remove(&id);
+        self.layout.remove_window(id);
+        if self.window_drag.as_ref().is_some_and(|d| d.id == id) {
+            self.window_drag = None;
+        }
+        self.sync_layout();
     }
 
     pub fn on_output_resized(&mut self, w: i32, h: i32) {
@@ -412,7 +497,29 @@ impl VitraState {
                     });
                     toplevel.send_configure();
                 }
+            } else if let Some(x11) = win.x11_surface() {
+                if pl.focused {
+                    focused_surface = x11.wl_surface();
+                    if let Some(xwm) = &mut self.xwm {
+                        let _ = xwm.raise_window(x11);
+                    }
+                }
+                let key = (pl.rect, pl.floating, pl.focused, pl.fullscreen);
+                if self.last_configured.get(&pl.id) != Some(&key) {
+                    self.last_configured.insert(pl.id, key);
+                    let _ = x11.configure(Rectangle::new(
+                        (pl.rect.x, pl.rect.y).into(),
+                        (pl.rect.w, pl.rect.h).into(),
+                    ));
+                    let _ = x11.set_activated(pl.focused);
+                    let _ = x11.set_fullscreen(pl.fullscreen);
+                }
             }
+        }
+
+        // Keep X11 override-redirect popups/menus stacked above normal windows.
+        for or_win in &self.override_redirect_windows {
+            self.space.raise_element(or_win, false);
         }
 
         // 3. Sync Wayland keyboard focus to the layout's focused window.
@@ -428,19 +535,27 @@ impl VitraState {
         self.needs_redraw = true;
     }
 
-    fn refresh_focused_title(&mut self) {
+    pub(crate) fn refresh_focused_title(&mut self) {
         self.focused_title_cache.clear();
         let Some(id) = self.layout.focused_window() else { return };
         let Some(win) = self.windows.get(&id) else { return };
-        let Some(toplevel) = win.toplevel() else { return };
-        with_states(toplevel.wl_surface(), |states| {
-            if let Some(d) = states.data_map.get::<XdgToplevelSurfaceData>() {
-                let guard = d.lock().unwrap();
-                if let Some(s) = guard.title.as_deref().or(guard.app_id.as_deref()) {
-                    self.focused_title_cache.push_str(s);
+        if let Some(toplevel) = win.toplevel() {
+            with_states(toplevel.wl_surface(), |states| {
+                if let Some(d) = states.data_map.get::<XdgToplevelSurfaceData>() {
+                    let guard = d.lock().unwrap();
+                    if let Some(s) = guard.title.as_deref().or(guard.app_id.as_deref()) {
+                        self.focused_title_cache.push_str(s);
+                    }
                 }
+            });
+        } else if let Some(x11) = win.x11_surface() {
+            let t = x11.title();
+            if !t.is_empty() {
+                self.focused_title_cache.push_str(&t);
+            } else {
+                self.focused_title_cache.push_str(&x11.class());
             }
-        });
+        }
     }
 
     pub fn switch_workspace(&mut self, ws: u8) {
@@ -552,27 +667,34 @@ impl VitraState {
         moving
     }
 
-    /// Evaluates `[[window_rule]]` entries for `id` once its `app_id` or `title` is available.
-    fn maybe_apply_window_rules(&mut self, id: WindowId) {
+    /// Evaluates `[[window_rule]]` entries for `id` once its `app_id` / `class` or `title` is available.
+    pub(crate) fn maybe_apply_window_rules(&mut self, id: WindowId) {
         if self.rules_applied.contains(&id) {
             return;
         }
         let Some(win) = self.windows.get(&id) else { return };
-        let Some(tl) = win.toplevel() else { return };
-        let surf_id = tl.wl_surface().id();
-        let (app_id, title) = with_states(tl.wl_surface(), |states| {
-            states
-                .data_map
-                .get::<XdgToplevelSurfaceData>()
-                .map(|d| {
-                    let g = d.lock().unwrap();
-                    (
-                        g.app_id.clone().unwrap_or_default(),
-                        g.title.clone().unwrap_or_default(),
-                    )
-                })
-                .unwrap_or_default()
-        });
+        let (surf_id, app_id, title) = if let Some(tl) = win.toplevel() {
+            let sid = Some(tl.wl_surface().id());
+            let (a, t) = with_states(tl.wl_surface(), |states| {
+                states
+                    .data_map
+                    .get::<XdgToplevelSurfaceData>()
+                    .map(|d| {
+                        let g = d.lock().unwrap();
+                        (
+                            g.app_id.clone().unwrap_or_default(),
+                            g.title.clone().unwrap_or_default(),
+                        )
+                    })
+                    .unwrap_or_default()
+            });
+            (sid, a, t)
+        } else if let Some(x11) = win.x11_surface() {
+            let sid = x11.wl_surface().map(|s| s.id());
+            (sid, x11.class(), x11.title())
+        } else {
+            return;
+        };
         if app_id.is_empty() && title.is_empty() {
             return;
         }
@@ -595,14 +717,14 @@ impl VitraState {
                 changed = true;
             }
         }
-        if let Some(blur) = matched.glass_blur {
+        if let (Some(blur), Some(sid)) = (matched.glass_blur, surf_id) {
             if blur && self.config.glass.app_blur {
-                if self.blurred_surfaces.insert(surf_id) {
+                if self.blurred_surfaces.insert(sid) {
                     info!("Window Rule: enabled native Liquid Glass blur for `{app_id}`");
                     self.needs_redraw = true;
                 }
             } else if !blur {
-                self.blurred_surfaces.remove(&surf_id);
+                self.blurred_surfaces.remove(&sid);
             }
         }
         if changed {
@@ -615,26 +737,30 @@ impl VitraState {
         let active_focused = self.layout.focused_window();
         let mut list = Vec::with_capacity(self.windows.len());
         for (&id, win) in &self.windows {
-            let (app_id, title, blurred) = win
-                .toplevel()
-                .map(|tl| {
-                    let b = self.blurred_surfaces.contains(&tl.wl_surface().id());
-                    let (a, t) = with_states(tl.wl_surface(), |states| {
-                        states
-                            .data_map
-                            .get::<XdgToplevelSurfaceData>()
-                            .map(|d| {
-                                let g = d.lock().unwrap();
-                                (
-                                    g.app_id.clone().unwrap_or_default(),
-                                    g.title.clone().unwrap_or_default(),
-                                )
-                            })
-                            .unwrap_or_default()
-                    });
-                    (a, t, b)
-                })
-                .unwrap_or_default();
+            let (app_id, title, blurred, is_x11) = if let Some(tl) = win.toplevel() {
+                let b = self.blurred_surfaces.contains(&tl.wl_surface().id());
+                let (a, t) = with_states(tl.wl_surface(), |states| {
+                    states
+                        .data_map
+                        .get::<XdgToplevelSurfaceData>()
+                        .map(|d| {
+                            let g = d.lock().unwrap();
+                            (
+                                g.app_id.clone().unwrap_or_default(),
+                                g.title.clone().unwrap_or_default(),
+                            )
+                        })
+                        .unwrap_or_default()
+                });
+                (a, t, b, false)
+            } else if let Some(x11) = win.x11_surface() {
+                let b = x11
+                    .wl_surface()
+                    .is_some_and(|s| self.blurred_surfaces.contains(&s.id()));
+                (x11.class(), x11.title(), b, true)
+            } else {
+                (String::new(), String::new(), false, false)
+            };
             let rect = self
                 .cached_placements
                 .iter()
@@ -650,6 +776,7 @@ impl VitraState {
                 "fullscreen": self.layout.is_fullscreen(id),
                 "focused": active_focused == Some(id),
                 "glass_blur": blurred,
+                "xwayland": is_x11,
             }));
         }
         serde_json::Value::Array(list)
@@ -670,8 +797,8 @@ impl VitraState {
 
     pub fn find_window_id_by_surface(&self, surface: &WlSurface) -> Option<WindowId> {
         self.windows.iter().find_map(|(&id, w)| {
-            w.toplevel()
-                .is_some_and(|t| t.wl_surface() == surface)
+            Self::window_wl_surface(w)
+                .is_some_and(|s| &s == surface)
                 .then_some(id)
         })
     }
@@ -707,6 +834,8 @@ impl VitraState {
         if let Some(window) = self.windows.get(&id) {
             if let Some(toplevel) = window.toplevel() {
                 toplevel.send_close();
+            } else if let Some(x11) = window.x11_surface() {
+                let _ = x11.close();
             }
         }
     }
@@ -777,8 +906,8 @@ impl VitraState {
         let radius = self.config.glass.app_blur_radius.clamp(0.0, 32.0);
         for pl in &self.cached_placements {
             let Some(win) = self.windows.get(&pl.id) else { continue };
-            let Some(tl) = win.toplevel() else { continue };
-            if self.blurred_surfaces.contains(&tl.wl_surface().id()) {
+            let Some(surf) = Self::window_wl_surface(win) else { continue };
+            if self.blurred_surfaces.contains(&surf.id()) {
                 let (x, y) = self
                     .window_springs
                     .get(&pl.id)
@@ -801,6 +930,30 @@ impl VitraState {
         }
     }
 
+    fn apply_session_env(&self, cmd: &mut Command) {
+        cmd.env("WAYLAND_DISPLAY", &self.socket_name)
+            .env("XDG_SESSION_TYPE", "wayland")
+            .env("XDG_CURRENT_DESKTOP", "Vitra")
+            .env("ELECTRON_OZONE_PLATFORM_HINT", "auto")
+            .env("NIXOS_OZONE_WL", "1")
+            .env("GDK_BACKEND", "wayland,x11")
+            .env("QT_QPA_PLATFORM", "wayland;xcb")
+            .env("SDL_VIDEODRIVER", "wayland,x11")
+            .env("MOZ_ENABLE_WAYLAND", "1")
+            .env("_JAVA_AWT_WM_NONREPARENTING", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if let Some(ipc) = &self.ipc_socket_path {
+            cmd.env("VITRA_IPC_SOCK", ipc);
+        }
+        if let Some(d) = &self.xwayland_display {
+            cmd.env("DISPLAY", d);
+        } else {
+            cmd.env_remove("DISPLAY");
+        }
+    }
+
     pub fn spawn_terminal(&self) {
         let configured = self.config.general.terminal.as_str();
         let candidates = [configured, "foot", "kitty"];
@@ -809,18 +962,7 @@ impl VitraState {
                 continue;
             }
             let mut cmd = Command::new(bin);
-            cmd.env("WAYLAND_DISPLAY", &self.socket_name)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            if let Some(ipc) = &self.ipc_socket_path {
-                cmd.env("VITRA_IPC_SOCK", ipc);
-            }
-            if let Some(d) = &self.xwayland_display {
-                cmd.env("DISPLAY", d);
-            } else {
-                cmd.env_remove("DISPLAY");
-            }
+            self.apply_session_env(&mut cmd);
             match cmd.spawn() {
                 Ok(_) => {
                     info!("Spawned `{bin}` on WAYLAND_DISPLAY={}", self.socket_name);
@@ -835,7 +977,7 @@ impl VitraState {
         );
     }
 
-    /// Launches a `.desktop` application directly inside Vitra's Wayland session.
+    /// Launches a `.desktop` application directly inside Vitra's Wayland + XWayland session.
     pub fn launch_app(&self, exec: &str, terminal: bool) {
         let mut cmd = if terminal {
             let mut c = Command::new(&self.config.general.terminal);
@@ -846,23 +988,13 @@ impl VitraState {
             c.args(["-c", exec]);
             c
         };
-        cmd.env("WAYLAND_DISPLAY", &self.socket_name)
-            .env("GDK_BACKEND", "wayland")
-            .env("QT_QPA_PLATFORM", "wayland")
-            .env("MOZ_ENABLE_WAYLAND", "1")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        if let Some(ipc) = &self.ipc_socket_path {
-            cmd.env("VITRA_IPC_SOCK", ipc);
-        }
-        if let Some(d) = &self.xwayland_display {
-            cmd.env("DISPLAY", d);
-        } else {
-            cmd.env_remove("DISPLAY");
-        }
+        self.apply_session_env(&mut cmd);
         match cmd.spawn() {
-            Ok(_) => info!("Launched `{exec}` on WAYLAND_DISPLAY={}", self.socket_name),
+            Ok(_) => info!(
+                "Launched `{exec}` on WAYLAND_DISPLAY={} DISPLAY={}",
+                self.socket_name,
+                self.xwayland_display.as_deref().unwrap_or("<none>")
+            ),
             Err(err) => warn!("Failed to launch `{exec}`: {err}"),
         }
     }
@@ -874,7 +1006,39 @@ impl CompositorHandler for VitraState {
     }
 
     fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
-        &client.get_data::<ClientState>().unwrap().compositor_state
+        if let Some(cs) = client.get_data::<ClientState>() {
+            &cs.compositor_state
+        } else if let Some(xwl) = client.get_data::<XWaylandClientData>() {
+            &xwl.compositor_state
+        } else {
+            panic!("unknown Wayland client data attached to client")
+        }
+    }
+
+    fn new_surface(&mut self, surface: &WlSurface) {
+        // Attach a zero-busy-wait kernel eventfd explicit-sync blocker (`DrmSyncPointBlocker`)
+        // to every surface that uses `wp_linux_drm_syncobj_manager_v1` (NVIDIA Electron/Chromium/Vulkan!).
+        add_pre_commit_hook::<Self, _>(surface, |state, _dh, surface| {
+            let maybe_acquire = with_states(surface, |states| {
+                let mut cached = states.cached_state.get::<DrmSyncobjCachedState>();
+                cached.pending().acquire_point.clone()
+            });
+            if let Some(acquire) = maybe_acquire {
+                if !acquire.is_signaled() {
+                    if let Some(client) = surface.client() {
+                        match acquire.generate_blocker() {
+                            Ok((blocker, source)) => {
+                                add_blocker(surface, blocker);
+                                state.pending_sync_sources.push((client, source));
+                            }
+                            Err(err) => {
+                                warn!("Explicit sync: generate_blocker failed: {err}");
+                            }
+                        }
+                    }
+                }
+            }
+        });
     }
 
     fn commit(&mut self, surface: &WlSurface) {
@@ -887,7 +1051,7 @@ impl CompositorHandler for VitraState {
             if let Some(window) = self
                 .space
                 .elements()
-                .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == &root))
+                .find(|w| Self::window_wl_surface(w).as_ref() == Some(&root))
             {
                 window.on_commit();
             }
@@ -1300,6 +1464,94 @@ impl Dispatch<wayland_protocols_plasma::blur::server::org_kde_kwin_blur::OrgKdeK
     }
 }
 
+impl XWaylandShellHandler for VitraState {
+    fn xwayland_shell_state(&mut self) -> &mut XWaylandShellState {
+        &mut self.xwayland_shell_state
+    }
+
+    fn surface_associated(&mut self, _xwm: XwmId, wl_surface: WlSurface, surface: X11Surface) {
+        if let Some(id) = self.find_window_id_by_x11(&surface) {
+            if self.layout.focused_window() == Some(id) {
+                if let Some(kb) = self.seat.get_keyboard() {
+                    let serial = SERIAL_COUNTER.next_serial();
+                    kb.set_focus(self, Some(wl_surface), serial);
+                }
+            }
+            self.maybe_apply_window_rules(id);
+            self.needs_redraw = true;
+        }
+    }
+}
+
+impl XwmHandler for VitraState {
+    fn xwm_state(&mut self, xwm: XwmId) -> &mut X11Wm {
+        self.xwm_state_mut(xwm)
+    }
+    fn new_window(&mut self, xwm: XwmId, window: X11Surface) {
+        self.xwm_new_window(xwm, window);
+    }
+    fn new_override_redirect_window(&mut self, xwm: XwmId, window: X11Surface) {
+        self.xwm_new_override_redirect_window(xwm, window);
+    }
+    fn map_window_request(&mut self, xwm: XwmId, window: X11Surface) {
+        self.xwm_map_window_request(xwm, window);
+    }
+    fn mapped_override_redirect_window(&mut self, xwm: XwmId, window: X11Surface) {
+        self.xwm_mapped_override_redirect_window(xwm, window);
+    }
+    fn unmapped_window(&mut self, xwm: XwmId, window: X11Surface) {
+        self.xwm_unmapped_window(xwm, window);
+    }
+    fn destroyed_window(&mut self, xwm: XwmId, window: X11Surface) {
+        self.xwm_destroyed_window(xwm, window);
+    }
+    fn configure_request(
+        &mut self,
+        xwm: XwmId,
+        window: X11Surface,
+        x: Option<i32>,
+        y: Option<i32>,
+        w: Option<u32>,
+        h: Option<u32>,
+        reorder: Option<Reorder>,
+    ) {
+        self.xwm_configure_request(xwm, window, x, y, w, h, reorder);
+    }
+    fn configure_notify(
+        &mut self,
+        xwm: XwmId,
+        window: X11Surface,
+        geometry: Rectangle<i32, Logical>,
+        above: Option<X11Window>,
+    ) {
+        self.xwm_configure_notify(xwm, window, geometry, above);
+    }
+    fn property_notify(&mut self, xwm: XwmId, window: X11Surface, property: WmWindowProperty) {
+        self.xwm_property_notify(xwm, window, property);
+    }
+    fn maximize_request(&mut self, xwm: XwmId, window: X11Surface) {
+        self.xwm_maximize_request(xwm, window);
+    }
+    fn fullscreen_request(&mut self, xwm: XwmId, window: X11Surface) {
+        self.xwm_fullscreen_request(xwm, window);
+    }
+    fn unfullscreen_request(&mut self, xwm: XwmId, window: X11Surface) {
+        self.xwm_unfullscreen_request(xwm, window);
+    }
+    fn move_request(&mut self, xwm: XwmId, window: X11Surface, button: u32) {
+        self.xwm_move_request(xwm, window, button);
+    }
+    fn resize_request(
+        &mut self,
+        xwm: XwmId,
+        window: X11Surface,
+        button: u32,
+        resize_edge: ResizeEdge,
+    ) {
+        self.xwm_resize_request(xwm, window, button, resize_edge);
+    }
+}
+
 impl smithay::wayland::tablet_manager::TabletSeatHandler for VitraState {}
 impl ClientDndGrabHandler for VitraState {}
 impl ServerDndGrabHandler for VitraState {}
@@ -1311,6 +1563,7 @@ delegate_dmabuf!(VitraState);
 delegate_drm_syncobj!(VitraState);
 delegate_xdg_shell!(VitraState);
 delegate_xdg_decoration!(VitraState);
+delegate_xwayland_shell!(VitraState);
 delegate_seat!(VitraState);
 delegate_data_device!(VitraState);
 delegate_primary_selection!(VitraState);

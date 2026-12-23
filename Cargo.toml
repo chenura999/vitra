@@ -33,6 +33,7 @@ smithay = { version = "0.7.1", default-features = false, features = [
     "renderer_glow",
     "wayland_frontend",
     "desktop",
+    "xwayland",
     "use_system_lib",
 ] }
 

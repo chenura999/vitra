@@ -68,12 +68,33 @@ impl LiquidSegmented {
         self.selected
     }
 
-    /// Updates selected segment from external input (e.g. `Alt + 1..5`) with a liquid lens hop!
+    /// Updates selected segment from external input (e.g. `Mod + 1..9`) with a liquid lens hop!
     pub fn set_selected(&mut self, index: usize) {
         let index = index.min(self.count - 1);
         if index != self.selected {
             self.selected = index;
             self.thumb.hop();
+        }
+    }
+
+    /// Synchronizes dynamic segment count & selected slot (e.g. `[1]` -> `[1, 2]` -> `[1, 2, 4]`)
+    /// while preserving smooth analytic Liquid Glass droplet physics!
+    pub fn sync_slots(&mut self, count: usize, selected: usize, bar_rect: Rect) {
+        let count = count.max(1);
+        let selected = selected.min(count - 1);
+        let count_changed = count != self.count;
+        self.count = count;
+        if !self.dragging {
+            let prev = self.selected;
+            self.selected = selected;
+            if selected != prev || (count_changed && count > 1) {
+                self.thumb.hop();
+            }
+            if count == 1 && count_changed {
+                self.thumb.pos.set(Self::cell_center_rel(bar_rect.width(), 1, 0));
+            }
+        } else {
+            self.selected = selected;
         }
     }
 

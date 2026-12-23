@@ -65,7 +65,7 @@ impl Default for LayoutConfig {
             gap_inner: 10,
             gap_outer: 14,
             inset_top: 52,
-            inset_bottom: 78,
+            inset_bottom: 14,
             default_ratio: 0.5,
         }
     }
@@ -642,6 +642,19 @@ impl WorkspaceManager {
         if let Some((_, rect)) = self.scratchpad.iter_mut().find(|(w, _)| *w == id) {
             rect.x = x;
             rect.y = y;
+        }
+    }
+
+    /// Updates both position and size of a floating window (e.g. X11 dialogs or configure requests).
+    pub fn set_floating_rect(&mut self, id: WindowId, new_rect: LayoutRect) {
+        for ws in &mut self.workspaces {
+            if let Some((_, rect)) = ws.floating.iter_mut().find(|(w, _)| *w == id) {
+                *rect = new_rect;
+                return;
+            }
+        }
+        if let Some((_, rect)) = self.scratchpad.iter_mut().find(|(w, _)| *w == id) {
+            *rect = new_rect;
         }
     }
 

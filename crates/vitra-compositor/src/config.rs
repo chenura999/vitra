@@ -64,7 +64,7 @@ impl Default for GeneralConfig {
         Self {
             terminal: "foot".into(),
             wallpaper: None,
-            xwayland: false,
+            xwayland: true,
             exec_once: Vec::new(),
         }
     }
@@ -292,14 +292,14 @@ const DEFAULT_VITRA_TOML: &str = r#"# Vitra — Native Rust Liquid Glass Wayland
 [general]
 terminal = "foot"
 # wallpaper = "~/Pictures/wallpaper.png"
-xwayland = false
+xwayland = true
 exec_once = []
 
 [layout]
 gap_inner = 10
 gap_outer = 14
 inset_top = 52
-inset_bottom = 78
+inset_bottom = 14
 default_ratio = 0.5
 animate_windows = true
 
