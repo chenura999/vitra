@@ -26,6 +26,8 @@ pub enum IpcRequest {
         quality: Option<String>,
         #[serde(default)]
         frost: Option<f32>,
+        #[serde(default)]
+        theme: Option<String>,
     },
     SetWallpaper {
         #[serde(default)]

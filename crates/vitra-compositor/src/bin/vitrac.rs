@@ -103,6 +103,7 @@ fn build_request(args: &[&str]) -> Result<Value, String> {
             Ok(json!({ "cmd": "dispatch", "action": action, "arg": rest.join(" ") }))
         }
         ["glass", "quality", q] => Ok(json!({ "cmd": "set_glass", "quality": q })),
+        ["glass", "theme", t] => Ok(json!({ "cmd": "set_glass", "theme": t })),
         ["glass", "frost", f] => {
             let val: f32 = f.parse().map_err(|_| format!("invalid frost float: {f}"))?;
             Ok(json!({ "cmd": "set_glass", "frost": val }))
@@ -202,6 +203,7 @@ fn print_help() {
            dispatch launcher|control_center|perf|lock|power|quit\n  \
            dispatch spawn <command>            Launch command inside Vitra session\n  \
            glass quality <auto|full|reduced|low>\n  \
+           glass theme <dark|light|auto>       Synchronize all Liquid Glass + desktop app themes\n  \
            glass frost <0.0..1.0>\n  \
            wallpaper [path/to/image]           Hot-swap wallpaper (omit for procedural)\n  \
            notify <summary> [body]             Display native Liquid Glass notification toast\n  \

@@ -14,7 +14,7 @@ use bytemuck::{Pod, Zeroable};
 use glow::HasContext;
 use tracing::{debug, warn};
 
-use crate::material::{Glass, Material, Quality};
+use crate::material::{Glass, GlassTheme, Material, Quality};
 use crate::math::{Color, Vec2, lerp};
 use crate::shaders::{BLUR_FS, BLUR_VS, GLASS_FS, GLASS_VS, STATS_CS};
 
@@ -502,6 +502,11 @@ pub struct GlassRenderer {
 
     pub light_dir: Vec2,
     pub quality: Quality,
+    /// Harmonized theme mode (`Dark` / `Light` / `Auto`) applied uniformly to every glass panel.
+    pub theme: GlassTheme,
+    /// Harmonized global darkness used in `GlassTheme::Auto` (smoothly averaged across desktop probes).
+    global_darkness: f32,
+    stats_frame_counter: u32,
     /// Global frost/tint response (`0.0` crystal clear .. `0.5` balanced preset .. `1.0` heavy frost).
     pub glass_frost: f32,
     auto: AutoQuality,
@@ -608,6 +613,9 @@ impl GlassRenderer {
                 captures: Vec::with_capacity(16),
                 light_dir: Vec2 { x: -0.45, y: -0.89 }.normalized(),
                 quality: Quality::Auto,
+                theme: GlassTheme::Dark,
+                global_darkness: 0.92,
+                stats_frame_counter: 0,
                 glass_frost: DEFAULT_GLASS_TINT,
                 auto: AutoQuality::default(),
                 smoothed_gpu_ms: None,
@@ -616,10 +624,21 @@ impl GlassRenderer {
         }
     }
 
-    /// Returns the smoothed adaptive darkness (`0.0` = light glass / dark text,
-    /// `1.0` = dark glass / white text) measured behind `id`, if available.
-    pub fn adaptive_darkness(&self, id: u64) -> Option<f32> {
-        self.adaptive_map.get(&id).map(|s| s.darkness)
+    /// Returns the harmonized desktop darkness (`0.0` = Light Glass / dark ink,
+    /// `1.0` = Dark Glass / light ink) shared uniformly across all Liquid Glass widgets.
+    #[inline]
+    pub fn effective_darkness(&self) -> f32 {
+        match self.theme {
+            GlassTheme::Dark => 1.0,
+            GlassTheme::Light => 0.0,
+            GlassTheme::Auto => self.global_darkness,
+        }
+    }
+
+    /// Returns the harmonized darkness for `id` (synchronized across all surfaces).
+    #[inline]
+    pub fn adaptive_darkness(&self, _id: u64) -> Option<f32> {
+        Some(self.effective_darkness())
     }
 
     /// Marks the start of a new compositor frame for multi-pass GPU timing
@@ -760,9 +779,12 @@ impl GlassRenderer {
             q => q.step(),
         };
 
-        // Pack GPU instances and compute regional capture rectangles (zero heap allocs).
-        let needed_mips = self.pack_frame(screen_w, screen_h, ppp, elements);
+        // Pack GPU instances and compute regional capture rectangles (damage-culled, zero heap allocs).
+        let needed_mips = self.pack_frame(screen_w, screen_h, ppp, elements, damage);
         if self.glass_scratch.is_empty() {
+            self.frame_stats.glass_count = 0;
+            self.frame_stats.captured_px = 0;
+            self.frame_stats.capture_regions = 0;
             return Ok(());
         }
 
@@ -820,9 +842,14 @@ impl GlassRenderer {
             }
 
             // 2. Scissored 5-tap tent downsample chain across only the mips needed by this pass!
-            let run_stats = self.stats_prog.is_some()
+            //    In Dark / Light mode, skips luminance compute shaders & forced 6-mip blur completely!
+            //    In Auto mode, throttles luminance probes to once every 12 glass frames (~5 Hz).
+            self.stats_frame_counter = self.stats_frame_counter.wrapping_add(1);
+            let run_stats = self.theme == GlassTheme::Auto
+                && self.stats_prog.is_some()
                 && self.stats_fence.is_none()
-                && !self.probe_rects.is_empty();
+                && !self.probe_rects.is_empty()
+                && (self.stats_frame_counter % 12 == 1);
             let mip_count = if run_stats { MIPS } else { needed_mips };
 
             gl.bind_vertex_array(Some(self.empty_vao));
@@ -1022,18 +1049,26 @@ impl GlassRenderer {
             );
             if !ptr.is_null() {
                 let slice = std::slice::from_raw_parts(ptr as *const [f32; 2], count);
+                let mut luma_sum = 0.0f32;
+                let mut luma_n = 0u32;
                 for (&id, &[mean_luma, dev]) in self.pending_probe_ids.iter().zip(slice.iter()) {
-                    // Dark backdrop (low luma) -> dark glass (darkness ~ 1.0);
-                    // Bright backdrop (high luma) -> light glass (darkness ~ 0.0).
+                    luma_sum += mean_luma;
+                    luma_n += 1;
                     let target_darkness = (1.0 - smoothstep_cpu(0.32, 0.68, mean_luma)).clamp(0.0, 1.0);
                     let target_shadow = (dev * 2.2).clamp(0.0, 0.8);
                     let entry = self.adaptive_map.entry(id).or_insert(AdaptiveState {
                         darkness: target_darkness,
                         shadow_boost: target_shadow,
                     });
-                    // Smooth temporal adaptation to avoid flicker during scrolling.
                     entry.darkness = lerp(entry.darkness, target_darkness, 0.14);
                     entry.shadow_boost = lerp(entry.shadow_boost, target_shadow, 0.14);
+                }
+                if luma_n > 0 {
+                    // Harmonize ONE global darkness across all desktop glass panels in Auto mode
+                    // so every bar, menu, toast, and card always matches!
+                    let avg_luma = luma_sum / luma_n as f32;
+                    let target_global = (1.0 - smoothstep_cpu(0.34, 0.66, avg_luma)).clamp(0.0, 1.0);
+                    self.global_darkness = lerp(self.global_darkness, target_global, 0.18);
                 }
                 self.gl.unmap_buffer(glow::SHADER_STORAGE_BUFFER);
             }
@@ -1042,7 +1077,14 @@ impl GlassRenderer {
         self.pending_probe_ids.clear();
     }
 
-    fn pack_frame(&mut self, screen_w: i32, screen_h: i32, ppp: f32, elements: &[Glass]) -> i32 {
+    fn pack_frame(
+        &mut self,
+        screen_w: i32,
+        screen_h: i32,
+        ppp: f32,
+        elements: &[Glass],
+        damage: Option<&[[i32; 4]]>,
+    ) -> i32 {
         self.glass_scratch.clear();
         self.gshape_scratch.clear();
         self.probe_rects.clear();
@@ -1051,12 +1093,32 @@ impl GlassRenderer {
 
         let screen_clip = [0.0, 0.0, screen_w as f32, screen_h as f32];
         let mut max_lod: i32 = 0;
+        let unified_darkness = self.effective_darkness();
 
         for g in elements {
             if g.presence <= 0.001 || g.shapes.is_empty() {
                 continue;
             }
             let m: &Material = &g.material;
+            let bounds = g.bounds();
+            let grow = m.shadow_radius * 2.0 + m.shadow_y.abs() + 3.0;
+            let expanded = bounds.expand(grow + g.fuse * 0.3);
+
+            // Damage-aware panel culling: skip capturing, blurring, and drawing panels
+            // completely outside the damaged screen rectangles!
+            if let Some(dmg_rects) = damage {
+                let gx0 = (expanded.min.x * ppp).floor() as i32;
+                let gy0 = (expanded.min.y * ppp).floor() as i32;
+                let gx1 = (expanded.max.x * ppp).ceil() as i32;
+                let gy1 = (expanded.max.y * ppp).ceil() as i32;
+                let touches = dmg_rects.iter().any(|&[dx, dy, dw, dh]| {
+                    dw > 0 && dh > 0 && gx0 < dx + dw && gx1 > dx && gy0 < dy + dh && gy1 > dy
+                });
+                if !touches {
+                    continue;
+                }
+            }
+
             let start = self.gshape_scratch.len() as u32;
             let mut min_half = f32::MAX;
 
@@ -1077,13 +1139,16 @@ impl GlassRenderer {
                 });
             }
 
-            let (darkness, shadow_boost) = match (g.id, g.adaptive) {
+            // Harmonize darkness uniformly across EVERY Liquid Glass panel using rust-glass's
+            // native `Material::{dark_range, light_range}` optical response!
+            let darkness = unified_darkness;
+            let shadow_boost = match (g.id, self.theme == GlassTheme::Auto) {
                 (Some(id), true) => self
                     .adaptive_map
                     .get(&id)
-                    .map(|st| (st.darkness, g.shadow_boost.max(st.shadow_boost)))
-                    .unwrap_or((g.darkness, g.shadow_boost)),
-                _ => (g.darkness, g.shadow_boost),
+                    .map(|st| g.shadow_boost.max(st.shadow_boost))
+                    .unwrap_or(g.shadow_boost),
+                _ => g.shadow_boost,
             };
 
             let max_depth = min_half * 0.98;
@@ -1109,14 +1174,11 @@ impl GlassRenderer {
             }
             let eff_blur = m.blur * (1.0 + frost * 1.5) * (1.0 - 0.62 * clear);
 
-            let bounds = g.bounds();
-            let grow = m.shadow_radius * 2.0 + m.shadow_y.abs() + 3.0;
             let shadow = (m.shadow * (1.0 + shadow_boost)).min(0.6);
             let c = bounds.center();
             let (glow_at, glow) = g.glow.unwrap_or((c, 0.0));
             let glow_radius = (bounds.width().max(bounds.height()) * 0.5).clamp(22.0, 70.0);
 
-            let expanded = bounds.expand(grow + g.fuse * 0.3);
             let inst = GlassGpu {
                 bounds: [
                     expanded.min.x * ppp,

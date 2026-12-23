@@ -383,6 +383,41 @@ impl Glass {
     }
 }
 
+/// Harmonized Liquid Glass color appearance across all surfaces.
+///
+/// Uses `rust-glass`'s native `Material::{dark_range, light_range}` optical response
+/// uniformly across the entire desktop (zero mismatched light/dark panels).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum GlassTheme {
+    /// Unified Dark Liquid Glass (`darkness = 1.0`, zero luminance compute overhead).
+    #[default]
+    Dark,
+    /// Unified Light Liquid Glass (`darkness = 0.0`, zero luminance compute overhead).
+    Light,
+    /// Harmonized Auto Liquid Glass (throttled global luminance average across the desktop).
+    Auto,
+}
+
+impl GlassTheme {
+    #[inline]
+    pub fn name(self) -> &'static str {
+        match self {
+            GlassTheme::Dark => "Dark",
+            GlassTheme::Light => "Light",
+            GlassTheme::Auto => "Auto",
+        }
+    }
+
+    #[inline]
+    pub fn next(self) -> Self {
+        match self {
+            GlassTheme::Dark => GlassTheme::Light,
+            GlassTheme::Light => GlassTheme::Auto,
+            GlassTheme::Auto => GlassTheme::Dark,
+        }
+    }
+}
+
 /// Adaptive GPU quality tier.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Quality {

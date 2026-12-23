@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use tracing::{info, warn};
-use vitra_glass::Quality;
+use vitra_glass::{GlassTheme, Quality};
 use vitra_layout::LayoutConfig;
 
 #[derive(Clone, Debug, Deserialize)]
@@ -111,6 +111,8 @@ impl LayoutSection {
 #[serde(default)]
 pub struct GlassSection {
     pub quality: String,
+    /// `"dark"` | `"light"` | `"auto"` | `"system"` (syncs with system color-scheme!).
+    pub theme: String,
     pub frost: f32,
     pub app_blur: bool,
     pub app_blur_radius: f32,
@@ -120,6 +122,7 @@ impl Default for GlassSection {
     fn default() -> Self {
         Self {
             quality: "auto".into(),
+            theme: "system".into(),
             frost: 0.5,
             app_blur: true,
             app_blur_radius: 10.0,
@@ -134,6 +137,21 @@ impl GlassSection {
             "reduced" => Quality::Reduced,
             "low" => Quality::Low,
             _ => Quality::Auto,
+        }
+    }
+
+    pub fn parsed_theme(&self, system_prefer_dark: bool) -> GlassTheme {
+        match self.theme.trim().to_ascii_lowercase().as_str() {
+            "dark" => GlassTheme::Dark,
+            "light" => GlassTheme::Light,
+            "auto" => GlassTheme::Auto,
+            _ => {
+                if system_prefer_dark {
+                    GlassTheme::Dark
+                } else {
+                    GlassTheme::Light
+                }
+            }
         }
     }
 }
@@ -306,6 +324,8 @@ animate_windows = true
 [glass]
 # "auto" | "full" | "reduced" | "low"
 quality = "auto"
+# "system" | "dark" | "light" | "auto" (harmonizes all glass panels + GTK/Electron/portal apps!)
+theme = "system"
 # 0.0 (crystal clear) .. 0.5 (balanced) .. 1.0 (heavy frost)
 frost = 0.5
 app_blur = true

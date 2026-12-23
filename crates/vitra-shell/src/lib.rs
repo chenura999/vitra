@@ -68,6 +68,7 @@ pub enum ShellAction {
     SetVolume(f32),
     SetFrost(f32),
     CycleQuality,
+    CycleTheme,
     ToggleWifi,
     ToggleBluetooth,
     MediaPrev,
@@ -119,11 +120,9 @@ pub struct ShellSnapshot<'a> {
     pub system: SystemStatus,
     pub media: &'a MediaStatus,
     pub perf: PerfSnapshot,
-    pub left_darkness: f32,
-    pub center_darkness: f32,
-    pub right_darkness: f32,
-    pub launcher_darkness: f32,
-    pub cc_darkness: f32,
+    /// Unified harmonized darkness (`0.0` = Light Glass / dark ink, `1.0` = Dark Glass / light ink)
+    /// shared identically across every single widget so all panels always match!
+    pub darkness: f32,
 }
 
 /// Two-pass render output from [`LiquidShell::build_frame`].
@@ -813,6 +812,7 @@ impl LiquidShell {
             ControlAction::ToggleWifi => Some(ShellAction::ToggleWifi),
             ControlAction::ToggleBluetooth => Some(ShellAction::ToggleBluetooth),
             ControlAction::CycleQuality => Some(ShellAction::CycleQuality),
+            ControlAction::CycleTheme => Some(ShellAction::CycleTheme),
             ControlAction::ToggleLensCard => {
                 self.toggle_lens_card();
                 None
@@ -890,6 +890,7 @@ impl LiquidShell {
 
         let w = snap.output_w;
         let h = snap.output_h;
+        let d = snap.darkness;
 
         // When locked, conceal ALL desktop UI & emit ONLY the Liquid Glass Lock Screen!
         if self.lock_screen.is_locked() {
@@ -898,7 +899,7 @@ impl LiquidShell {
                 h,
                 &self.clock_cache,
                 &self.date_clock_cache,
-                snap.launcher_darkness,
+                d,
                 &mut self.base_glass_buf,
                 &mut self.base_ui_buf,
             );
@@ -929,7 +930,7 @@ impl LiquidShell {
                 }
             }
 
-            // 1. Left Top Bar Pill: Dynamic Hyprland-style Liquid Glass Workspace Slider
+            // 1. Left Top Bar Pill: Dynamic Liquid Glass Workspace Slider
             //    (starts at `[1]`, expands dynamically to `[1, 2]`, `[1, 2, 4]`, etc.).
             let mut ws_labels = ["1"; 9];
             let mut ws_occupied = [false; 9];
@@ -943,7 +944,7 @@ impl LiquidShell {
             self.ws_slider.emit(
                 BAR_ID_LEFT,
                 left_r,
-                snap.left_darkness,
+                d,
                 &ws_labels[..count],
                 &ws_occupied[..count],
                 &mut self.base_glass_buf,
@@ -967,7 +968,7 @@ impl LiquidShell {
                 text: center_text,
                 pos: center_r.center(),
                 size: 12.5,
-                color: Self::ink(snap.center_darkness, 0.95),
+                color: Self::ink(d, 0.95),
                 align: TextAlign::Center,
             });
 
@@ -978,7 +979,7 @@ impl LiquidShell {
                 .push(Glass::new(right_r, Corner::Capsule, Material::REGULAR).id(BAR_ID_RIGHT));
             self.vol_slider.emit(
                 vol_r,
-                snap.right_darkness,
+                d,
                 &mut self.base_ui_buf,
                 &mut self.lens_glass_buf,
             );
@@ -994,7 +995,7 @@ impl LiquidShell {
                 text: format!("{vol_pct:>3}% · {mode_str} · {gpu_str}").into(),
                 pos: vec2(vol_r.max.x + 10.0, right_r.center().y),
                 size: 11.5,
-                color: Self::ink(snap.right_darkness, 0.90),
+                color: Self::ink(d, 0.90),
                 align: TextAlign::Left,
             });
 
@@ -1002,7 +1003,7 @@ impl LiquidShell {
             self.base_ui_buf.push(UiCmd::Rect {
                 rect: plus_r,
                 corner: Corner::Capsule,
-                color: Color::rgba(1.0, 1.0, 1.0, lerp(0.45, 0.18, snap.right_darkness)),
+                color: Color::rgba(1.0, 1.0, 1.0, lerp(0.45, 0.18, d)),
                 color2: None,
                 gradient_dir: Vec2::ZERO,
                 stroke: 0.0,
@@ -1012,7 +1013,7 @@ impl LiquidShell {
                 text: "+".into(),
                 pos: plus_r.center(),
                 size: 14.5,
-                color: Self::ink(snap.right_darkness, 0.95),
+                color: Self::ink(d, 0.95),
                 align: TextAlign::Center,
             });
         }
@@ -1032,14 +1033,14 @@ impl LiquidShell {
                 text: format!("Liquid Glass · {}", self.card_preset.name()).into(),
                 pos: vec2(cr.center().x, cr.min.y + 26.0),
                 size: 13.0,
-                color: Color::rgba(1.0, 1.0, 1.0, 0.92),
+                color: Self::ink(d, 0.94),
                 align: TextAlign::Center,
             });
             self.base_ui_buf.push(UiCmd::Text {
                 text: format!("Drag over terminal · {}+Ctrl+1/2/3", snap.mod_label).into(),
                 pos: vec2(cr.center().x, cr.max.y - 22.0),
                 size: 11.5,
-                color: Color::rgba(1.0, 1.0, 1.0, 0.68),
+                color: Self::ink(d, 0.68),
                 align: TextAlign::Center,
             });
         }
@@ -1052,7 +1053,7 @@ impl LiquidShell {
             sys.lens_card_on = self.show_lens_card;
             self.control_center.emit(
                 w,
-                snap.cc_darkness,
+                d,
                 &sys,
                 snap.media,
                 &mut self.base_glass_buf,
@@ -1065,7 +1066,7 @@ impl LiquidShell {
         if !self.notifications.is_empty() {
             self.notifications.emit(
                 w,
-                snap.cc_darkness,
+                d,
                 &mut self.base_glass_buf,
                 &mut self.base_ui_buf,
             );
@@ -1076,7 +1077,7 @@ impl LiquidShell {
             self.launcher.emit(
                 w,
                 h,
-                snap.launcher_darkness,
+                d,
                 &mut self.base_glass_buf,
                 &mut self.base_ui_buf,
             );
@@ -1089,7 +1090,7 @@ impl LiquidShell {
                 &DESKTOP_MENU_ITEMS,
                 w,
                 h,
-                snap.cc_darkness,
+                d,
                 &mut self.base_glass_buf,
                 &mut self.base_ui_buf,
             );
@@ -1101,7 +1102,7 @@ impl LiquidShell {
                 OSD_GLASS_ID,
                 w,
                 h,
-                snap.center_darkness,
+                d,
                 &mut self.base_glass_buf,
                 &mut self.base_ui_buf,
             );
@@ -1116,7 +1117,7 @@ impl LiquidShell {
                 POWER_DIALOG_BUTTONS,
                 w,
                 h,
-                snap.launcher_darkness,
+                d,
                 &mut self.base_glass_buf,
                 &mut self.base_ui_buf,
             );
@@ -1126,7 +1127,7 @@ impl LiquidShell {
         if self.perf_hud.is_visible() {
             self.perf_hud.emit(
                 h,
-                snap.left_darkness,
+                d,
                 &snap.perf,
                 &mut self.base_glass_buf,
                 &mut self.base_ui_buf,
@@ -1140,7 +1141,7 @@ impl LiquidShell {
                 h,
                 &self.clock_cache,
                 &self.date_clock_cache,
-                snap.launcher_darkness,
+                d,
                 &mut self.base_glass_buf,
                 &mut self.base_ui_buf,
             );

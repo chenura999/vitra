@@ -8,8 +8,8 @@
 //! - Live MPRIS Now Playing media card
 
 use vitra_glass::{
-    ButtonKind, Color, Corner, Glass, LiquidButton, LiquidToggle, Material, Quality, Rect, Spring,
-    TextAlign, Tuning, UiCmd, Vec2, lerp, vec2,
+    ButtonKind, Color, Corner, Glass, GlassTheme, LiquidButton, LiquidToggle, Material, Quality,
+    Rect, Spring, TextAlign, Tuning, UiCmd, Vec2, lerp, vec2,
 };
 
 use crate::widgets::LiquidSlider;
@@ -22,6 +22,7 @@ pub enum ControlAction {
     ToggleWifi,
     ToggleBluetooth,
     CycleQuality,
+    CycleTheme,
     ToggleLensCard,
     OpenPowerDialog,
     SetVolume(f32),
@@ -47,6 +48,7 @@ pub struct SystemStatus {
     pub wifi_on: bool,
     pub bt_on: bool,
     pub quality: Quality,
+    pub theme: GlassTheme,
     pub lens_card_on: bool,
     pub gpu_ms: Option<f32>,
 }
@@ -57,6 +59,7 @@ impl Default for SystemStatus {
             wifi_on: false,
             bt_on: false,
             quality: Quality::Auto,
+            theme: GlassTheme::Dark,
             lens_card_on: false,
             gpu_ms: None,
         }
@@ -69,6 +72,7 @@ pub struct ControlCenter {
     wifi_toggle: LiquidToggle,
     bt_toggle: LiquidToggle,
     lens_toggle: LiquidToggle,
+    theme_btn: LiquidButton,
     quality_btn: LiquidButton,
     power_btn: LiquidButton,
     media_btns: [LiquidButton; 3],
@@ -87,6 +91,7 @@ impl ControlCenter {
             wifi_toggle: LiquidToggle::new(true, 0.82).with_tint(LiquidToggle::APPLE_BLUE),
             bt_toggle: LiquidToggle::new(true, 0.82).with_tint(LiquidToggle::APPLE_BLUE),
             lens_toggle: LiquidToggle::new(false, 0.82).with_tint(LiquidToggle::APPLE_GREEN),
+            theme_btn: LiquidButton::new(),
             quality_btn: LiquidButton::new(),
             power_btn: LiquidButton::new(),
             media_btns: [LiquidButton::new(); 3],
@@ -121,6 +126,7 @@ impl ControlCenter {
 
     pub fn close(&mut self) {
         self.open = false;
+        self.theme_btn.cancel();
         self.quality_btn.cancel();
         self.power_btn.cancel();
         for b in &mut self.media_btns {
@@ -168,8 +174,8 @@ impl ControlCenter {
     fn action_btn_rect(output_w: f32, col: usize) -> Rect {
         let p = Self::panel_rect(output_w, false);
         let pad = 14.0;
-        let gap = 10.0;
-        let bw = (p.width() - pad * 2.0 - gap) * 0.5;
+        let gap = 8.0;
+        let bw = (p.width() - pad * 2.0 - gap * 2.0) / 3.0;
         Rect::from_min_size(vec2(p.min.x + pad + col as f32 * (bw + gap), p.min.y + 138.0), vec2(bw, 32.0))
     }
 
@@ -210,8 +216,9 @@ impl ControlCenter {
         moving |= self.vol_slider.tick(Self::vol_track_rect(output_w), dt);
         moving |= self.frost_slider.tick(Self::frost_track_rect(output_w), dt);
         if self.is_visible() {
-            moving |= self.quality_btn.tick(Self::action_btn_rect(output_w, 0), self.pointer, dt);
-            moving |= self.power_btn.tick(Self::action_btn_rect(output_w, 1), self.pointer, dt);
+            moving |= self.theme_btn.tick(Self::action_btn_rect(output_w, 0), self.pointer, dt);
+            moving |= self.quality_btn.tick(Self::action_btn_rect(output_w, 1), self.pointer, dt);
+            moving |= self.power_btn.tick(Self::action_btn_rect(output_w, 2), self.pointer, dt);
             for (i, b) in self.media_btns.iter_mut().enumerate() {
                 moving |= b.tick(Self::media_btn_rect(output_w, i), self.pointer, dt);
             }
@@ -239,8 +246,9 @@ impl ControlCenter {
             return (true, fc.map(ControlAction::SetFrost));
         }
         let mut dirty = false;
-        dirty |= self.quality_btn.on_motion(pos, Self::action_btn_rect(output_w, 0));
-        dirty |= self.power_btn.on_motion(pos, Self::action_btn_rect(output_w, 1));
+        dirty |= self.theme_btn.on_motion(pos, Self::action_btn_rect(output_w, 0));
+        dirty |= self.quality_btn.on_motion(pos, Self::action_btn_rect(output_w, 1));
+        dirty |= self.power_btn.on_motion(pos, Self::action_btn_rect(output_w, 2));
         for (i, b) in self.media_btns.iter_mut().enumerate() {
             dirty |= b.on_motion(pos, Self::media_btn_rect(output_w, i));
         }
@@ -286,12 +294,16 @@ impl ControlCenter {
             return (true, fval.map(ControlAction::SetFrost));
         }
 
-        // 3. Tactile LiquidButtons (Quality, Power, Media).
-        let (qc, qclick) = self.quality_btn.on_button(pressed, pos, Self::action_btn_rect(output_w, 0));
+        // 3. Tactile LiquidButtons (Theme, Quality, Power, Media).
+        let (tc, tclick) = self.theme_btn.on_button(pressed, pos, Self::action_btn_rect(output_w, 0));
+        if tc {
+            return (true, tclick.then_some(ControlAction::CycleTheme));
+        }
+        let (qc, qclick) = self.quality_btn.on_button(pressed, pos, Self::action_btn_rect(output_w, 1));
         if qc {
             return (true, qclick.then_some(ControlAction::CycleQuality));
         }
-        let (pc, pclick) = self.power_btn.on_button(pressed, pos, Self::action_btn_rect(output_w, 1));
+        let (pc, pclick) = self.power_btn.on_button(pressed, pos, Self::action_btn_rect(output_w, 2));
         if pc {
             if pclick {
                 self.close();
@@ -391,23 +403,34 @@ impl ControlCenter {
             toggle.emit(track, darkness, p, base_ui, lens_glass);
         }
 
-        // Tactile LiquidButtons: Glass Quality + Power Sheet.
-        let q_label = format!("Quality: {}", quality_name(status.quality));
-        self.quality_btn.emit(
+        // Tactile LiquidButtons: Harmonized Theme + Glass Quality + Power Sheet.
+        let t_label = format!("Theme: {}", status.theme.name());
+        self.theme_btn.emit(
             Self::action_btn_rect(output_w, 0),
             Corner::Capsule,
+            t_label,
+            11.0,
+            ButtonKind::Glass,
+            darkness,
+            p,
+            base_ui,
+        );
+        let q_label = format!("Qual: {}", quality_name(status.quality));
+        self.quality_btn.emit(
+            Self::action_btn_rect(output_w, 1),
+            Corner::Capsule,
             q_label,
-            11.8,
+            11.0,
             ButtonKind::Glass,
             darkness,
             p,
             base_ui,
         );
         self.power_btn.emit(
-            Self::action_btn_rect(output_w, 1),
+            Self::action_btn_rect(output_w, 2),
             Corner::Capsule,
             "Power…",
-            11.8,
+            11.2,
             ButtonKind::Tinted(Color::rgba(0.92, 0.32, 0.30, 0.56)),
             darkness,
             p,

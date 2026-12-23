@@ -235,6 +235,8 @@ pub struct VitraState {
     pub client_pressed_buttons: HashSet<u32>,
     pub running: bool,
     pub needs_redraw: bool,
+    /// Active harmonized dark-theme preference exported to spawned GTK/Qt/Electron apps.
+    pub prefer_dark: bool,
 
     pub dmabuf_import_fn: Option<Box<dyn FnMut(Dmabuf) -> bool>>,
 }
@@ -350,6 +352,7 @@ impl VitraState {
             client_pressed_buttons: HashSet::new(),
             running: true,
             needs_redraw: true,
+            prefer_dark: true,
             dmabuf_import_fn: None,
         }
     }
@@ -1071,6 +1074,10 @@ impl VitraState {
             .env("SDL_VIDEODRIVER", "wayland,x11")
             .env("MOZ_ENABLE_WAYLAND", "1")
             .env("_JAVA_AWT_WM_NONREPARENTING", "1")
+            .env(
+                "GTK_THEME",
+                if self.prefer_dark { "adw-gtk3-dark" } else { "adw-gtk3" },
+            )
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());

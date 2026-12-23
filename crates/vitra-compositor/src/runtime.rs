@@ -63,12 +63,12 @@ use smithay::{
 };
 use tracing::{error, info, warn};
 use vitra_glass::{
-    Color, Corner, GlStateGuard, Glass, GlassRenderer, Quality, Rect, UiCmd, UiRenderer, vec2,
+    Color, Corner, GlStateGuard, Glass, GlassRenderer, GlassTheme, Quality, Rect, UiCmd,
+    UiRenderer, vec2,
 };
 use vitra_layout::Direction;
 use vitra_shell::{
-    BAR_ID_CENTER, BAR_ID_LEFT, BAR_ID_RIGHT, CONTROL_CENTER_GLASS_ID, CardPreset,
-    FRAMETIME_SAMPLES, LAUNCHER_GLASS_ID, MediaStatus, PerfSnapshot, ShellAction, ShellSnapshot,
+    CardPreset, FRAMETIME_SAMPLES, MediaStatus, PerfSnapshot, ShellAction, ShellSnapshot,
     SystemStatus,
 };
 
@@ -635,7 +635,16 @@ impl VitraRuntime {
             .map_err(|e| format!("GL init error: {e}"))??;
 
         glass.quality = state.config.glass.parsed_quality();
+        glass.theme = state.config.glass.parsed_theme(sys.prefer_dark());
         glass.glass_frost = state.config.glass.frost.clamp(0.0, 1.0);
+        state.prefer_dark = match glass.theme {
+            GlassTheme::Dark => true,
+            GlassTheme::Light => false,
+            GlassTheme::Auto => sys.prefer_dark(),
+        };
+        if glass.theme != GlassTheme::Auto {
+            sys.set_system_theme(state.prefer_dark);
+        }
 
         Ok(Self {
             display,
@@ -824,10 +833,23 @@ impl VitraRuntime {
         let new_wp = cfg.resolved_wallpaper();
         let old_wp = self.state.config.resolved_wallpaper();
 
-        {
+        let new_theme = {
             let mut g = self.glass.borrow_mut();
             g.quality = cfg.glass.parsed_quality();
+            g.theme = cfg.glass.parsed_theme(self.sys.prefer_dark());
             g.glass_frost = cfg.glass.frost.clamp(0.0, 1.0);
+            g.theme
+        };
+        match new_theme {
+            GlassTheme::Dark => {
+                self.state.prefer_dark = true;
+                self.sys.set_system_theme(true);
+            }
+            GlassTheme::Light => {
+                self.state.prefer_dark = false;
+                self.sys.set_system_theme(false);
+            }
+            GlassTheme::Auto => {}
         }
         self.state.apply_config(cfg);
 
@@ -872,6 +894,7 @@ impl VitraRuntime {
                     "perf_hud": self.state.shell.is_perf_hud_open(),
                     "scratchpad_count": self.state.layout.scratchpad_count(),
                     "glass_quality": format!("{:?}", g.quality),
+                    "glass_theme": g.theme.name(),
                     "glass_frost": g.glass_frost,
                     "gpu_ms": g.frame_stats.gpu_ms,
                     "fps": fps,
@@ -993,7 +1016,8 @@ impl VitraRuntime {
                 }
                 other => IpcResponse::err(format!("unknown dispatch action: {other}")),
             },
-            IpcRequest::SetGlass { quality, frost } => {
+            IpcRequest::SetGlass { quality, frost, theme } => {
+                let mut sync_dark: Option<bool> = None;
                 {
                     let mut g = self.glass.borrow_mut();
                     if let Some(q) = quality {
@@ -1005,9 +1029,27 @@ impl VitraRuntime {
                             other => return IpcResponse::err(format!("invalid quality: {other}")),
                         };
                     }
+                    if let Some(t) = theme {
+                        g.theme = match t.trim().to_ascii_lowercase().as_str() {
+                            "dark" => {
+                                sync_dark = Some(true);
+                                GlassTheme::Dark
+                            }
+                            "light" => {
+                                sync_dark = Some(false);
+                                GlassTheme::Light
+                            }
+                            "auto" => GlassTheme::Auto,
+                            other => return IpcResponse::err(format!("invalid theme: {other}")),
+                        };
+                    }
                     if let Some(f) = frost {
                         g.glass_frost = f.clamp(0.0, 1.0);
                     }
+                }
+                if let Some(dark) = sync_dark {
+                    self.state.prefer_dark = dark;
+                    self.sys.set_system_theme(dark);
                 }
                 self.mark_shell_dirty();
                 IpcResponse::ok_msg("updated glass parameters")
@@ -1155,6 +1197,26 @@ impl VitraRuntime {
                     g.quality
                 };
                 info!("Glass quality -> {next_q:?}");
+                self.mark_shell_dirty();
+            }
+            ShellAction::CycleTheme => {
+                let next_t = {
+                    let mut g = self.glass.borrow_mut();
+                    g.theme = g.theme.next();
+                    g.theme
+                };
+                match next_t {
+                    GlassTheme::Dark => {
+                        self.state.prefer_dark = true;
+                        self.sys.set_system_theme(true);
+                    }
+                    GlassTheme::Light => {
+                        self.state.prefer_dark = false;
+                        self.sys.set_system_theme(false);
+                    }
+                    GlassTheme::Auto => {}
+                }
+                info!("Harmonized Theme -> {}", next_t.name());
                 self.mark_shell_dirty();
             }
             ShellAction::ToggleWifi => {
@@ -1781,25 +1843,22 @@ impl VitraRuntime {
         let show_shell = is_primary && !locked_external && (!has_fullscreen || self.state.shell.has_visible_overlay());
         let perf_snap = self.perf_snapshot();
 
-        // 1. Pre-compute shell snapshot & build shell frame cleanly before borrowing `self`.
-        if show_shell {
-            let (gpu_ms, quality, left_d, center_d, right_d, launch_d, cc_d) = {
+        // 1. Pre-compute shell snapshot ONLY when shell changed (or Perf HUD is live / first frame).
+        //    Skips ALL CPU string formatting & shell rebuild work on pure hardware-cursor frames!
+        let need_shell_rebuild = self.shell_dirty_for_drm
+            || self.state.shell.is_perf_hud_open()
+            || self.state.shell.last_frame_slices().0.is_empty();
+        if show_shell && need_shell_rebuild {
+            let (gpu_ms, quality, theme, darkness) = {
                 let g = self.glass.borrow();
-                (
-                    g.frame_stats.gpu_ms,
-                    g.quality,
-                    g.adaptive_darkness(BAR_ID_LEFT).unwrap_or(0.75),
-                    g.adaptive_darkness(BAR_ID_CENTER).unwrap_or(0.75),
-                    g.adaptive_darkness(BAR_ID_RIGHT).unwrap_or(0.75),
-                    g.adaptive_darkness(LAUNCHER_GLASS_ID).unwrap_or(0.78),
-                    g.adaptive_darkness(CONTROL_CENTER_GLASS_ID).unwrap_or(0.78),
-                )
+                (g.frame_stats.gpu_ms, g.quality, g.theme, g.effective_darkness())
             };
 
             let system_status = SystemStatus {
                 wifi_on: self.sys.wifi_on(),
                 bt_on: self.sys.bt_on(),
                 quality,
+                theme,
                 lens_card_on: self.state.shell.show_lens_card,
                 gpu_ms,
             };
@@ -1825,11 +1884,7 @@ impl VitraRuntime {
                 system: system_status,
                 media: &self.media,
                 perf: perf_snap,
-                left_darkness: left_d,
-                center_darkness: center_d,
-                right_darkness: right_d,
-                launcher_darkness: launch_d,
-                cc_darkness: cc_d,
+                darkness,
             };
             let _ = state.shell.build_frame(&snap);
         }
@@ -2111,23 +2166,16 @@ impl VitraRuntime {
         let locked_internal = self.state.shell.is_locked();
         let locked_external = self.state.external_lock_active;
 
-        let (gpu_ms, quality, left_d, center_d, right_d, launch_d, cc_d) = {
+        let (gpu_ms, quality, theme, darkness) = {
             let g = self.glass.borrow();
-            (
-                g.frame_stats.gpu_ms,
-                g.quality,
-                g.adaptive_darkness(BAR_ID_LEFT).unwrap_or(0.75),
-                g.adaptive_darkness(BAR_ID_CENTER).unwrap_or(0.75),
-                g.adaptive_darkness(BAR_ID_RIGHT).unwrap_or(0.75),
-                g.adaptive_darkness(LAUNCHER_GLASS_ID).unwrap_or(0.78),
-                g.adaptive_darkness(CONTROL_CENTER_GLASS_ID).unwrap_or(0.78),
-            )
+            (g.frame_stats.gpu_ms, g.quality, g.theme, g.effective_darkness())
         };
 
         let system_status = SystemStatus {
             wifi_on: self.sys.wifi_on(),
             bt_on: self.sys.bt_on(),
             quality,
+            theme,
             lens_card_on: self.state.shell.show_lens_card,
             gpu_ms,
         };
@@ -2261,11 +2309,7 @@ impl VitraRuntime {
             system: system_status,
             media: &self.media,
             perf: perf_snap,
-            left_darkness: left_d,
-            center_darkness: center_d,
-            right_darkness: right_d,
-            launcher_darkness: launch_d,
-            cc_darkness: cc_d,
+            darkness,
         };
         let shell_frame = state.shell.build_frame(&snap);
 
