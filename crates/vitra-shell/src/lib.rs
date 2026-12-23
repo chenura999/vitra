@@ -10,7 +10,9 @@
 
 pub mod control_center;
 pub mod launcher;
+pub mod lock_screen;
 pub mod notifications;
+pub mod perf_hud;
 pub mod widgets;
 
 use std::time::Duration;
@@ -25,7 +27,9 @@ pub use control_center::{
     CONTROL_CENTER_GLASS_ID, ControlAction, ControlCenter, MediaStatus, SystemStatus,
 };
 pub use launcher::{AppLauncher, LAUNCHER_GLASS_ID};
+pub use lock_screen::{LOCK_CARD_GLASS_ID, LOCK_VEIL_GLASS_ID, LiquidLockScreen, LockAction};
 pub use notifications::{IncomingNotification, NOTIF_BASE_GLASS_ID, NotificationCenter};
+pub use perf_hud::{FRAMETIME_SAMPLES, LiquidPerfHud, PERF_HUD_GLASS_ID, PerfSnapshot};
 pub use widgets::{LiquidSegmented, LiquidSlider};
 
 pub const BAR_ID_LEFT: u64 = 10;
@@ -38,17 +42,18 @@ pub const OSD_GLASS_ID: u64 = 26;
 
 const WS_LABELS: [&str; 9] = ["1", "2", "3", "4", "5", "6", "7", "8", "9"];
 
-const DESKTOP_MENU_ITEMS: [MenuEntry; 6] = [
+const DESKTOP_MENU_ITEMS: [MenuEntry; 7] = [
     MenuEntry { label: "New Terminal", shortcut: "Mod+Enter", destructive: false, divider_before: false },
     MenuEntry { label: "App Launcher", shortcut: "Mod+Space", destructive: false, divider_before: false },
     MenuEntry { label: "Control Center", shortcut: "Mod+C", destructive: false, divider_before: false },
-    MenuEntry { label: "Optical Lens Card", shortcut: "Mod+G", destructive: false, divider_before: true },
-    MenuEntry { label: "Test Notification", shortcut: "Mod+N", destructive: false, divider_before: false },
-    MenuEntry { label: "Power & Session…", shortcut: "Mod+Shift+E", destructive: true, divider_before: true },
+    MenuEntry { label: "Performance HUD", shortcut: "Mod+P", destructive: false, divider_before: true },
+    MenuEntry { label: "Optical Lens Card", shortcut: "Mod+G", destructive: false, divider_before: false },
+    MenuEntry { label: "Lock Screen", shortcut: "Mod+Shift+L", destructive: false, divider_before: true },
+    MenuEntry { label: "Power & Session…", shortcut: "Mod+Shift+E", destructive: true, divider_before: false },
 ];
 
 const POWER_DIALOG_BUTTONS: [(&str, ButtonKind); 4] = [
-    ("Cancel", ButtonKind::Glass),
+    ("Lock Screen", ButtonKind::Glass),
     ("Quit Vitra", ButtonKind::Prominent),
     ("Suspend", ButtonKind::Tinted(Color::rgba(0.32, 0.56, 0.96, 0.65))),
     ("Reboot", ButtonKind::Destructive),
@@ -68,6 +73,7 @@ pub enum ShellAction {
     MediaPrev,
     MediaPlayPause,
     MediaNext,
+    VerifyLockPassword(String),
     QuitCompositor,
     SystemSuspend,
     SystemReboot,
@@ -112,6 +118,7 @@ pub struct ShellSnapshot<'a> {
     pub placements: &'a [WindowPlacement],
     pub system: SystemStatus,
     pub media: &'a MediaStatus,
+    pub perf: PerfSnapshot,
     pub left_darkness: f32,
     pub center_darkness: f32,
     pub right_darkness: f32,
@@ -142,6 +149,8 @@ pub struct LiquidShell {
     context_menu: LiquidMenu,
     power_dialog: LiquidDialog<4>,
     osd: LiquidOsd,
+    lock_screen: LiquidLockScreen,
+    perf_hud: LiquidPerfHud,
     pre_mute_volume: f32,
 
     pub show_lens_card: bool,
@@ -183,6 +192,8 @@ impl LiquidShell {
             context_menu: LiquidMenu::new(),
             power_dialog: LiquidDialog::new(),
             osd: LiquidOsd::new(),
+            lock_screen: LiquidLockScreen::new("user".into()),
+            perf_hud: LiquidPerfHud::new(),
             pre_mute_volume: initial_volume.max(0.35),
             show_lens_card: false,
             card_pos,
@@ -225,13 +236,63 @@ impl LiquidShell {
     }
 
     pub fn is_capturing_pointer(&self) -> bool {
-        self.dragging_card
+        self.lock_screen.is_locked()
+            || self.dragging_card
             || self.ws_slider.is_dragging()
             || self.vol_slider.is_dragging()
             || self.control_center.is_dragging()
             || self.launcher.is_open()
             || self.context_menu.open
             || self.power_dialog.open
+    }
+
+    pub fn set_username(&mut self, username: String) {
+        self.lock_screen.set_username(username);
+    }
+
+    #[inline]
+    pub fn is_locked(&self) -> bool {
+        self.lock_screen.is_locked()
+    }
+
+    pub fn lock(&mut self) {
+        self.close_overlays();
+        self.lock_screen.lock();
+    }
+
+    pub fn on_lock_auth_success(&mut self) {
+        self.lock_screen.on_auth_success();
+    }
+
+    pub fn on_lock_auth_failed(&mut self) {
+        self.lock_screen.on_auth_failed();
+    }
+
+    pub fn lock_push_char(&mut self, ch: char) {
+        self.lock_screen.push_char(ch);
+    }
+
+    pub fn lock_backspace(&mut self) {
+        self.lock_screen.backspace();
+    }
+
+    pub fn lock_clear(&mut self) {
+        self.lock_screen.clear_input();
+    }
+
+    pub fn lock_submit(&mut self) -> Option<ShellAction> {
+        self.lock_screen
+            .submit()
+            .map(|LockAction::SubmitPassword(pw)| ShellAction::VerifyLockPassword(pw))
+    }
+
+    #[inline]
+    pub fn is_perf_hud_open(&self) -> bool {
+        self.perf_hud.open
+    }
+
+    pub fn toggle_perf_hud(&mut self) {
+        self.perf_hud.toggle();
     }
 
     pub fn toggle_launcher(&mut self) {
@@ -243,9 +304,11 @@ impl LiquidShell {
         self.launcher.toggle();
     }
 
-    /// Returns `true` when any overlay (Launcher, Control Center, Menu, Dialog, OSD, Lens Card, or Toast) is visible.
+    /// Returns `true` when any overlay (Lock Screen, Perf HUD, Launcher, Control Center, Menu, Dialog, OSD, Lens Card, or Toast) is visible.
     pub fn has_visible_overlay(&self) -> bool {
-        self.launcher.is_visible()
+        self.lock_screen.is_visible()
+            || self.perf_hud.is_visible()
+            || self.launcher.is_visible()
             || self.control_center.is_visible()
             || self.context_menu.is_visible()
             || self.power_dialog.is_visible()
@@ -474,6 +537,8 @@ impl LiquidShell {
         active |= self.context_menu.tick(&DESKTOP_MENU_ITEMS, output_w, output_h, dt);
         active |= self.power_dialog.tick(self.pointer, output_w, output_h, dt);
         active |= self.osd.tick(dt);
+        active |= self.lock_screen.tick(output_w, output_h, dt);
+        active |= self.perf_hud.tick(dt);
         let toast_start_y = self.control_center.panel_bottom_y(output_w, has_media) + 10.0;
         active |= self.notifications.tick(toast_start_y, dt);
         active |= self.card_glow.step(self.card_glow_target, Tuning::SMOOTH, dt);
@@ -488,6 +553,11 @@ impl LiquidShell {
     ) -> (bool, Option<ShellAction>) {
         self.pointer = pos;
         let mut dirty = false;
+
+        // Lock screen captures ALL pointer input exclusively!
+        if self.lock_screen.is_locked() {
+            return (self.lock_screen.on_motion(pos, output_w, output_h), None);
+        }
 
         // 0. Modal power dialog & desktop context menu get priority hover.
         if self.power_dialog.on_motion(pos, output_w, output_h) {
@@ -566,11 +636,24 @@ impl LiquidShell {
         self.pointer_down = pressed;
         let p = self.pointer;
 
+        // Lock screen captures ALL clicks exclusively!
+        if self.lock_screen.is_locked() {
+            let act = self
+                .lock_screen
+                .on_button(pressed, p, output_w, output_h)
+                .map(|LockAction::SubmitPassword(pw)| ShellAction::VerifyLockPassword(pw));
+            return (true, true, act);
+        }
+
         // 0. Click-to-dismiss notification toasts, Power Dialog, or Context Menu first.
         if self.power_dialog.open {
             let (consumed, clicked) = self.power_dialog.on_button(pressed, p, output_w, output_h);
             if consumed {
                 let act = match clicked {
+                    Some(0) => {
+                        self.lock();
+                        None
+                    }
                     Some(1) => Some(ShellAction::QuitCompositor),
                     Some(2) => Some(ShellAction::SystemSuspend),
                     Some(3) => Some(ShellAction::SystemReboot),
@@ -595,14 +678,18 @@ impl LiquidShell {
                         None
                     }
                     Some(3) => {
-                        self.toggle_lens_card();
+                        self.toggle_perf_hud();
                         None
                     }
                     Some(4) => {
-                        self.push_demo_notification();
+                        self.toggle_lens_card();
                         None
                     }
                     Some(5) => {
+                        self.lock();
+                        None
+                    }
+                    Some(6) => {
                         self.toggle_power_dialog();
                         None
                     }
@@ -803,6 +890,24 @@ impl LiquidShell {
 
         let w = snap.output_w;
         let h = snap.output_h;
+
+        // When locked, conceal ALL desktop UI & emit ONLY the Liquid Glass Lock Screen!
+        if self.lock_screen.is_locked() {
+            self.lock_screen.emit(
+                w,
+                h,
+                &self.clock_cache,
+                &self.date_clock_cache,
+                snap.launcher_darkness,
+                &mut self.base_glass_buf,
+                &mut self.base_ui_buf,
+            );
+            return ShellFrame {
+                base_glass: &self.base_glass_buf,
+                base_ui: &self.base_ui_buf,
+                lens_glass: &self.lens_glass_buf,
+            };
+        }
 
         if !snap.has_fullscreen {
             // 0. Glowing focus ring around focused window.
@@ -1017,6 +1122,30 @@ impl LiquidShell {
             );
         }
 
+        // 11. Toggleable Live Liquid Glass Performance & Frametime HUD (`Mod + P`).
+        if self.perf_hud.is_visible() {
+            self.perf_hud.emit(
+                h,
+                snap.left_darkness,
+                &snap.perf,
+                &mut self.base_glass_buf,
+                &mut self.base_ui_buf,
+            );
+        }
+
+        // 12. Closing transition fade-out for Liquid Glass Lock Screen (after unlock).
+        if self.lock_screen.is_visible() {
+            self.lock_screen.emit(
+                w,
+                h,
+                &self.clock_cache,
+                &self.date_clock_cache,
+                snap.launcher_darkness,
+                &mut self.base_glass_buf,
+                &mut self.base_ui_buf,
+            );
+        }
+
         ShellFrame {
             base_glass: &self.base_glass_buf,
             base_ui: &self.base_ui_buf,
@@ -1072,5 +1201,22 @@ mod tests {
         ws[3].window_count = 0;
         shell.sync_workspaces(&ws, 2);
         assert_eq!(shell.visible_workspaces(), &[1, 2]);
+    }
+
+    #[test]
+    fn lock_screen_captures_input_and_shakes_on_failure() {
+        let mut shell = LiquidShell::new(1920.0, 1080.0, 0.5, 0.5);
+        shell.set_username("alonexe".into());
+        assert!(!shell.is_locked());
+        shell.lock();
+        assert!(shell.is_locked());
+        shell.lock_push_char('a');
+        shell.lock_push_char('b');
+        let act = shell.lock_submit();
+        assert_eq!(act, Some(ShellAction::VerifyLockPassword("ab".into())));
+        shell.on_lock_auth_failed();
+        assert!(shell.is_locked());
+        shell.on_lock_auth_success();
+        assert!(!shell.is_locked());
     }
 }

@@ -71,6 +71,10 @@ fn main() {
     let ok = resp.get("ok").and_then(Value::as_bool).unwrap_or(false);
     if json_mode {
         println!("{}", serde_json::to_string_pretty(&resp).unwrap_or(resp_line));
+    } else if positional.first().copied() == Some("bench") && ok {
+        if let Some(d) = resp.get("data") {
+            print_bench_table(d);
+        }
     } else if let Some(msg) = resp.get("message").and_then(Value::as_str) {
         if ok {
             println!("{msg}");
@@ -89,7 +93,10 @@ fn main() {
 fn build_request(args: &[&str]) -> Result<Value, String> {
     match args {
         ["status"] => Ok(json!({ "cmd": "status" })),
+        ["bench"] => Ok(json!({ "cmd": "bench" })),
         ["windows"] => Ok(json!({ "cmd": "windows" })),
+        ["lock"] => Ok(json!({ "cmd": "dispatch", "action": "lock" })),
+        ["perf"] => Ok(json!({ "cmd": "dispatch", "action": "perf" })),
         ["reload"] => Ok(json!({ "cmd": "dispatch", "action": "reload" })),
         ["dispatch", action] => Ok(json!({ "cmd": "dispatch", "action": action })),
         ["dispatch", action, rest @ ..] => {
@@ -140,6 +147,42 @@ fn find_socket() -> Option<PathBuf> {
     socks.pop()
 }
 
+fn print_bench_table(d: &Value) {
+    let fps = d.get("fps").and_then(Value::as_f64).unwrap_or(0.0);
+    let avg = d.get("frame_ms_avg").and_then(Value::as_f64).unwrap_or(0.0);
+    let p99 = d.get("frame_ms_p99").and_then(Value::as_f64).unwrap_or(0.0);
+    let gpu = d
+        .get("glass_gpu_ms")
+        .and_then(Value::as_f64)
+        .map(|v| format!("{v:.2} ms"))
+        .unwrap_or_else(|| "0.00 ms".into());
+    let rss = d.get("rss_mb").and_then(Value::as_f64).unwrap_or(0.0);
+    let outputs = d.get("outputs").and_then(Value::as_u64).unwrap_or(1);
+    let ds = d.get("direct_scanout_frames").and_then(Value::as_u64).unwrap_or(0);
+    let vrr = d.get("vrr_active").and_then(Value::as_bool).unwrap_or(false);
+    let xwl = d
+        .get("xwayland_display")
+        .and_then(Value::as_str)
+        .unwrap_or("off");
+    let qual = d
+        .get("glass_quality")
+        .and_then(Value::as_str)
+        .unwrap_or("Auto");
+
+    println!("┌──────────────────────────────────────────────────┐");
+    println!("│          Vitra Live Performance Report           │");
+    println!("├────────────────────────┬─────────────────────────┤");
+    println!("│ Architecture           │ Single-Process Pure Rust│");
+    println!("│ Resident RAM (RSS)     │ {rss:>6.1} MiB              │");
+    println!("│ Live FPS               │ {fps:>6.1} FPS              │");
+    println!("│ Frame Time (avg / p99) │ {avg:>5.2} ms / {p99:>5.2} ms     │");
+    println!("│ Liquid Glass GPU       │ {gpu:>10} ({qual:<7})   │");
+    println!("│ Direct Scanout Frames  │ {ds:<23} │");
+    println!("│ Gaming VRR             │ {:<23} │", if vrr { "Active" } else { "Standby / Off" });
+    println!("│ Outputs / XWayland     │ {outputs} display(s) · {xwl:<8} │");
+    println!("└────────────────────────┴─────────────────────────┘");
+}
+
 fn print_help() {
     println!(
         "vitrac — Vitra Compositor IPC CLI\n\n\
@@ -147,17 +190,20 @@ fn print_help() {
            vitrac [--json] <COMMAND>\n\n\
          COMMANDS:\n  \
            status                              Show workspaces, glass telemetry & DRM stats\n  \
+           bench                               Print live FPS, frametime, GPU & RAM benchmark table\n  \
            windows                             List all mapped windows and rules\n  \
+           lock                                Lock session with built-in Liquid Glass Lock Screen\n  \
+           perf                                Toggle Liquid Glass Live Performance HUD\n  \
            reload                              Hot-reload ~/.config/vitra/vitra.toml\n  \
            dispatch workspace <1..9>           Switch active workspace\n  \
            dispatch move_to_workspace <1..9>   Move focused window to workspace\n  \
            dispatch fullscreen|floating|close  Toggle fullscreen/floating or close focused\n  \
            dispatch scratchpad|send_scratchpad Toggle scratchpad or send focused window\n  \
-           dispatch launcher|control_center|power|quit\n  \
+           dispatch launcher|control_center|perf|lock|power|quit\n  \
            dispatch spawn <command>            Launch command inside Vitra session\n  \
            glass quality <auto|full|reduced|low>\n  \
            glass frost <0.0..1.0>\n  \
-           wallpaper [path/to/image]           Hot-swap wallpaper (omit for procedural Tahoe)\n  \
+           wallpaper [path/to/image]           Hot-swap wallpaper (omit for procedural)\n  \
            notify <summary> [body]             Display native Liquid Glass notification toast\n  \
            screenshot [output.png]             Capture framebuffer to PNG"
     );

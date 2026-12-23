@@ -6,6 +6,7 @@
 //!   (default mod = `Super`, `Ctrl+Alt+F1..F7` VT switching)
 
 mod audio;
+mod auth;
 mod config;
 mod dbus;
 mod drm_backend;
@@ -33,6 +34,7 @@ use smithay::{
 use tracing::{error, info};
 
 use crate::audio::SystemBridge;
+use crate::auth::AuthBridge;
 use crate::config::{VitraConfig, default_config_path, load_or_create_config};
 use crate::dbus::DbusHandle;
 use crate::drm_backend::DrmConfig;
@@ -165,6 +167,7 @@ fn run_winit(
 
     let (sys, initial_volume) = SystemBridge::start();
     let (dbus, dbus_rx) = DbusHandle::start(replace_notifications);
+    let (auth, auth_rx) = AuthBridge::new();
     let enable_xwayland = enable_xwayland || config.general.xwayland;
     let mut state = VitraState::new(
         dh.clone(),
@@ -184,6 +187,7 @@ fn run_winit(
         socket,
         &mut display,
         dbus_rx,
+        auth_rx,
         &socket_name,
         &config_path,
         |a: &mut WinitApp| &mut a.rt,
@@ -205,6 +209,7 @@ fn run_winit(
         wallpaper_path,
         sys,
         dbus,
+        auth,
     )?;
     rt.ipc_server = ipc_server;
     rt.state.exec_startup_commands();
@@ -248,6 +253,7 @@ fn run_winit(
     info!(" Vitra Nested (winit) running on WAYLAND_DISPLAY={socket_name}");
     info!(" Active Modifier: {m}  (bare-metal TTY auto-selects DRM + Super)");
     info!("   App Launcher           : {m} + Space   · Control Center : {m} + C");
+    info!("   Performance HUD        : {m} + P       · Lock Screen    : {m} + Shift + L");
     info!("   Test Liquid Toast      : {m} + N       · Spawn terminal : {m} + Enter");
     info!("   Fullscreen toggle      : {m} + F       · Floating       : {m} + V");
     info!("   Dynamic Workspaces     : Drag/scroll top-left pill or press {m} + 1..9");

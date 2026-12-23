@@ -21,13 +21,14 @@ use smithay::{
         renderer::{glow::GlowRenderer, sync::Fence},
     },
     delegate_compositor, delegate_cursor_shape, delegate_data_device, delegate_dmabuf,
-    delegate_drm_syncobj, delegate_fractional_scale, delegate_output, delegate_pointer_constraints,
-    delegate_primary_selection, delegate_relative_pointer, delegate_seat, delegate_shm,
-    delegate_viewporter, delegate_xdg_activation, delegate_xdg_decoration, delegate_xdg_shell,
-    delegate_xwayland_shell,
+    delegate_drm_syncobj, delegate_fractional_scale, delegate_layer_shell, delegate_output,
+    delegate_pointer_constraints, delegate_primary_selection, delegate_relative_pointer,
+    delegate_seat, delegate_session_lock, delegate_shm, delegate_viewporter,
+    delegate_xdg_activation, delegate_xdg_decoration, delegate_xdg_shell, delegate_xwayland_shell,
     desktop::{
-        PopupKeyboardGrab, PopupKind, PopupManager, PopupPointerGrab, PopupUngrabStrategy, Space,
-        Window, find_popup_root_surface, get_popup_toplevel_coords,
+        LayerSurface as DesktopLayerSurface, PopupKeyboardGrab, PopupKind, PopupManager,
+        PopupPointerGrab, PopupUngrabStrategy, Space, Window, find_popup_root_surface,
+        get_popup_toplevel_coords, layer_map_for_output,
     },
     input::{
         Seat, SeatHandler, SeatState,
@@ -76,10 +77,19 @@ use smithay::{
             },
             primary_selection::{PrimarySelectionHandler, PrimarySelectionState},
         },
-        shell::xdg::{
-            PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
-            XdgToplevelSurfaceData,
-            decoration::{XdgDecorationHandler, XdgDecorationState},
+        session_lock::{
+            LockSurface, SessionLockHandler, SessionLockManagerState, SessionLocker,
+        },
+        shell::{
+            wlr_layer::{
+                Layer as WlrLayer, LayerSurface as WlrLayerSurface, WlrLayerShellHandler,
+                WlrLayerShellState,
+            },
+            xdg::{
+                PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
+                XdgToplevelSurfaceData,
+                decoration::{XdgDecorationHandler, XdgDecorationState},
+            },
         },
         shm::{ShmHandler, ShmState},
         viewporter::ViewporterState,
@@ -167,7 +177,13 @@ pub struct VitraState {
     #[allow(dead_code)]
     pub pointer_constraints_state: PointerConstraintsState,
     pub xwayland_shell_state: XWaylandShellState,
+    pub layer_shell_state: WlrLayerShellState,
+    pub session_lock_state: SessionLockManagerState,
     pub xwm: Option<X11Wm>,
+    /// External `ext-session-lock-v1` locker state (`swaylock` / `hyprlock`).
+    pub external_lock_active: bool,
+    pub external_locker: Option<SessionLocker>,
+    pub external_lock_surfaces: HashMap<String, LockSurface>,
     #[allow(dead_code)]
     pub blur_manager_global: GlobalId,
     #[allow(dead_code)]
@@ -185,6 +201,8 @@ pub struct VitraState {
     pub space: Space<Window>,
     pub popups: PopupManager,
     pub output: Output,
+    /// All active outputs (multi-monitor DRM/KMS support; `outputs[0]` is the primary output).
+    pub outputs: Vec<Output>,
     pub xwayland_display: Option<String>,
     pub ipc_socket_path: Option<PathBuf>,
 
@@ -249,6 +267,8 @@ impl VitraState {
         let relative_pointer_state = RelativePointerManagerState::new::<Self>(&display_handle);
         let pointer_constraints_state = PointerConstraintsState::new::<Self>(&display_handle);
         let xwayland_shell_state = XWaylandShellState::new::<Self>(&display_handle);
+        let layer_shell_state = WlrLayerShellState::new::<Self>(&display_handle);
+        let session_lock_state = SessionLockManagerState::new::<Self, _>(&display_handle, |_| true);
         let blur_manager_global = display_handle.create_global::<
             Self,
             wayland_protocols_plasma::blur::server::org_kde_kwin_blur_manager::OrgKdeKwinBlurManager,
@@ -289,7 +309,12 @@ impl VitraState {
             relative_pointer_state,
             pointer_constraints_state,
             xwayland_shell_state,
+            layer_shell_state,
+            session_lock_state,
             xwm: None,
+            external_lock_active: false,
+            external_locker: None,
+            external_lock_surfaces: HashMap::new(),
             blur_manager_global,
             screencopy_global,
             blurred_surfaces: HashSet::new(),
@@ -300,6 +325,7 @@ impl VitraState {
             seat,
             space,
             popups: PopupManager::default(),
+            outputs: vec![output.clone()],
             output,
             xwayland_display: None,
             ipc_socket_path: None,
@@ -376,6 +402,45 @@ impl VitraState {
             (mode.w as f64 / scale).round() as i32,
             (mode.h as f64 / scale).round() as i32,
         )
+    }
+
+    /// Maps an additional connected DRM monitor into `Space` at logical `(x_offset, 0)`.
+    pub fn add_secondary_output(&mut self, output: Output, x_offset: i32) {
+        self.space.map_output(&output, (x_offset, 0));
+        self.outputs.push(output);
+    }
+
+    /// Combined logical `(width, height)` bounding box across all connected outputs.
+    pub fn total_logical_bounds(&self) -> (f64, f64) {
+        let mut max_x = 0.0_f64;
+        let mut max_y = 0.0_f64;
+        for out in &self.outputs {
+            if let Some(geo) = self.space.output_geometry(out) {
+                max_x = max_x.max((geo.loc.x + geo.size.w) as f64);
+                max_y = max_y.max((geo.loc.y + geo.size.h) as f64);
+            }
+        }
+        if max_x <= 0.0 || max_y <= 0.0 {
+            let (w, h) = self.output_logical_size();
+            (w as f64, h as f64)
+        } else {
+            (max_x, max_y)
+        }
+    }
+
+    /// Returns `true` if the session is locked by either Vitra's Liquid Glass Lock Screen
+    /// or an external `ext-session-lock-v1` client (`swaylock` / `hyprlock`).
+    #[inline]
+    pub fn is_locked(&self) -> bool {
+        self.shell.is_locked() || self.external_lock_active
+    }
+
+    /// Confirms any pending `ext-session-lock-v1` `SessionLocker` after a cleared lock frame.
+    pub fn confirm_external_lock_if_pending(&mut self) {
+        if let Some(locker) = self.external_locker.take() {
+            locker.lock();
+            info!("SessionLock: confirmed ext-session-lock-v1 lock to client");
+        }
     }
 
     /// Extracts the underlying `WlSurface` for both Wayland `xdg_toplevel` and XWayland `X11Surface` windows.
@@ -813,11 +878,76 @@ impl VitraState {
         &self,
         pos: Point<f64, Logical>,
     ) -> Option<(WlSurface, Point<f64, Logical>)> {
-        self.space.element_under(pos).and_then(|(window, location)| {
+        // When externally locked (`ext-session-lock-v1`), route pointer strictly to the lock surface!
+        if self.external_lock_active {
+            for out in &self.outputs {
+                if let Some(geo) = self.space.output_geometry(out) {
+                    if pos.x >= geo.loc.x as f64
+                        && pos.y >= geo.loc.y as f64
+                        && pos.x < (geo.loc.x + geo.size.w) as f64
+                        && pos.y < (geo.loc.y + geo.size.h) as f64
+                    {
+                        if let Some(ls) = self.external_lock_surfaces.get(&out.name()) {
+                            return Some((ls.wl_surface().clone(), geo.loc.to_f64()));
+                        }
+                    }
+                }
+            }
+            return None;
+        }
+        if self.shell.is_locked() {
+            return None;
+        }
+
+        // 1. Check `Overlay` and `Top` wlr-layer-shell surfaces above normal windows.
+        for out in &self.outputs {
+            if let Some(geo) = self.space.output_geometry(out) {
+                let rel = pos - geo.loc.to_f64();
+                let map = layer_map_for_output(out);
+                for layer in [WlrLayer::Overlay, WlrLayer::Top] {
+                    if let Some(ls) = map.layer_under(layer, rel) {
+                        if let Some(lgeo) = map.layer_geometry(ls) {
+                            if let Some((s, sloc)) = ls.surface_under(
+                                rel - lgeo.loc.to_f64(),
+                                smithay::desktop::WindowSurfaceType::ALL,
+                            ) {
+                                return Some((s, (geo.loc + lgeo.loc + sloc).to_f64()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Normal Wayland & XWayland windows in `Space`.
+        if let Some(hit) = self.space.element_under(pos).and_then(|(window, location)| {
             window
                 .surface_under(pos - location.to_f64(), smithay::desktop::WindowSurfaceType::ALL)
                 .map(|(s, surface_loc)| (s, (location + surface_loc).to_f64()))
-        })
+        }) {
+            return Some(hit);
+        }
+
+        // 3. Check `Bottom` and `Background` wlr-layer-shell surfaces underneath windows.
+        for out in &self.outputs {
+            if let Some(geo) = self.space.output_geometry(out) {
+                let rel = pos - geo.loc.to_f64();
+                let map = layer_map_for_output(out);
+                for layer in [WlrLayer::Bottom, WlrLayer::Background] {
+                    if let Some(ls) = map.layer_under(layer, rel) {
+                        if let Some(lgeo) = map.layer_geometry(ls) {
+                            if let Some((s, sloc)) = ls.surface_under(
+                                rel - lgeo.loc.to_f64(),
+                                smithay::desktop::WindowSurfaceType::ALL,
+                            ) {
+                                return Some((s, (geo.loc + lgeo.loc + sloc).to_f64()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        None
     }
 
     pub fn focus_window_under(&mut self, pos: Point<f64, Logical>) {
@@ -1069,6 +1199,25 @@ impl CompositorHandler for VitraState {
             });
             if !initial_configure_sent {
                 let _ = popup.send_configure();
+            }
+        }
+
+        // Update wlr-layer-shell initial configure & arrangement.
+        for out in &self.outputs {
+            let mut map = layer_map_for_output(out);
+            let layer_surf = map.layers().find(|l| l.wl_surface() == surface).cloned();
+            if let Some(layer_surf) = layer_surf {
+                let initial_configure_sent = with_states(surface, |states| {
+                    states
+                        .data_map
+                        .get::<smithay::wayland::shell::wlr_layer::LayerSurfaceData>()
+                        .map(|d| d.lock().unwrap().initial_configure_sent)
+                        .unwrap_or(false)
+                });
+                if !initial_configure_sent {
+                    layer_surf.layer_surface().send_configure();
+                }
+                map.arrange();
             }
         }
 
@@ -1552,6 +1701,101 @@ impl XwmHandler for VitraState {
     }
 }
 
+impl WlrLayerShellHandler for VitraState {
+    fn shell_state(&mut self) -> &mut WlrLayerShellState {
+        &mut self.layer_shell_state
+    }
+
+    fn new_layer_surface(
+        &mut self,
+        surface: WlrLayerSurface,
+        wl_output: Option<wl_output::WlOutput>,
+        layer: WlrLayer,
+        namespace: String,
+    ) {
+        let output = wl_output
+            .as_ref()
+            .and_then(Output::from_resource)
+            .unwrap_or_else(|| self.output.clone());
+        let mut map = layer_map_for_output(&output);
+        let desktop_layer = DesktopLayerSurface::new(surface, namespace.clone());
+        if let Err(err) = map.map_layer(&desktop_layer) {
+            warn!("LayerShell: failed to map `{namespace}`: {err:?}");
+            return;
+        }
+        map.arrange();
+        desktop_layer.layer_surface().send_configure();
+        info!(
+            "LayerShell: mapped `{namespace}` on {} (layer={layer:?})",
+            output.name()
+        );
+        self.needs_redraw = true;
+    }
+
+    fn layer_destroyed(&mut self, surface: WlrLayerSurface) {
+        for out in &self.outputs {
+            let mut map = layer_map_for_output(out);
+            let found = map
+                .layers()
+                .find(|l| l.layer_surface() == &surface)
+                .cloned();
+            if let Some(l) = found {
+                map.unmap_layer(&l);
+                map.arrange();
+                self.needs_redraw = true;
+            }
+        }
+    }
+}
+
+impl SessionLockHandler for VitraState {
+    fn lock_state(&mut self) -> &mut SessionLockManagerState {
+        &mut self.session_lock_state
+    }
+
+    fn lock(&mut self, confirmation: SessionLocker) {
+        info!("SessionLock: external ext-session-lock-v1 client requested lock");
+        self.external_lock_active = true;
+        self.external_locker = Some(confirmation);
+        self.external_lock_surfaces.clear();
+        self.shell.close_overlays();
+        if let Some(kb) = self.seat.get_keyboard() {
+            let serial = SERIAL_COUNTER.next_serial();
+            kb.set_focus(self, None, serial);
+        }
+        self.needs_redraw = true;
+    }
+
+    fn unlock(&mut self) {
+        info!("SessionLock: external ext-session-lock-v1 client unlocked session");
+        self.external_lock_active = false;
+        self.external_locker = None;
+        self.external_lock_surfaces.clear();
+        self.sync_layout();
+    }
+
+    fn new_surface(&mut self, surface: LockSurface, wl_output: wl_output::WlOutput) {
+        let output = Output::from_resource(&wl_output).unwrap_or_else(|| self.output.clone());
+        let size = output
+            .current_mode()
+            .map(|m| m.size)
+            .unwrap_or((1920, 1080).into());
+        let scale = output.current_scale().fractional_scale();
+        let lw = (size.w as f64 / scale).round().max(1.0) as u32;
+        let lh = (size.h as f64 / scale).round().max(1.0) as u32;
+        surface.with_pending_state(|st| {
+            st.size = Some((lw, lh).into());
+        });
+        surface.send_configure();
+        if let Some(kb) = self.seat.get_keyboard() {
+            let serial = SERIAL_COUNTER.next_serial();
+            kb.set_focus(self, Some(surface.wl_surface().clone()), serial);
+        }
+        self.external_lock_surfaces.insert(output.name(), surface);
+        self.needs_redraw = true;
+    }
+}
+
 impl smithay::wayland::tablet_manager::TabletSeatHandler for VitraState {}
 impl ClientDndGrabHandler for VitraState {}
 impl ServerDndGrabHandler for VitraState {}
@@ -1564,6 +1808,8 @@ delegate_drm_syncobj!(VitraState);
 delegate_xdg_shell!(VitraState);
 delegate_xdg_decoration!(VitraState);
 delegate_xwayland_shell!(VitraState);
+delegate_layer_shell!(VitraState);
+delegate_session_lock!(VitraState);
 delegate_seat!(VitraState);
 delegate_data_device!(VitraState);
 delegate_primary_selection!(VitraState);

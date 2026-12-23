@@ -14,6 +14,7 @@ use tracing::{info, warn};
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum IpcRequest {
     Status,
+    Bench,
     Windows,
     Dispatch {
         action: String,

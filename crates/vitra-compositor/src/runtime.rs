@@ -34,7 +34,7 @@ use smithay::{
             utils::{CommitCounter, DamageSet, OpaqueRegions},
         },
     },
-    desktop::space::SpaceRenderElements,
+    desktop::{layer_map_for_output, space::SpaceRenderElements},
     input::{
         keyboard::{FilterResult, Keysym},
         pointer::{
@@ -42,6 +42,7 @@ use smithay::{
             RelativeMotionEvent,
         },
     },
+    output::Output,
     reexports::{
         calloop::{
             EventLoop, Interest, Mode as TriggerMode, PostAction,
@@ -55,7 +56,10 @@ use smithay::{
         Buffer as BufferCoords, Logical, Physical, Point, Rectangle, SERIAL_COUNTER, Scale, Size,
         Transform,
     },
-    wayland::compositor::with_states,
+    wayland::{
+        compositor::with_states,
+        shell::wlr_layer::Layer as WlrLayer,
+    },
 };
 use tracing::{error, info, warn};
 use vitra_glass::{
@@ -64,10 +68,12 @@ use vitra_glass::{
 use vitra_layout::Direction;
 use vitra_shell::{
     BAR_ID_CENTER, BAR_ID_LEFT, BAR_ID_RIGHT, CONTROL_CENTER_GLASS_ID, CardPreset,
-    LAUNCHER_GLASS_ID, MediaStatus, ShellAction, ShellSnapshot, SystemStatus,
+    FRAMETIME_SAMPLES, LAUNCHER_GLASS_ID, MediaStatus, PerfSnapshot, ShellAction, ShellSnapshot,
+    SystemStatus,
 };
 
 use crate::audio::SystemBridge;
+use crate::auth::{AuthBridge, AuthResult};
 use crate::config::{create_config_inotify_fd, drain_inotify_fd, load_config};
 use crate::dbus::{DbusEvent, DbusHandle, MediaCmd};
 use crate::ipc::{IpcRequest, IpcResponse, IpcServer, default_screenshot_path, handle_client_stream};
@@ -505,11 +511,68 @@ impl RenderElement<GlowRenderer> for AppGlassElement<'_> {
 render_elements! {
     pub VitraDrmElement<='a, GlowRenderer>;
     CursorMem = MemoryRenderBufferRenderElement<GlowRenderer>,
-    CursorSurf = WaylandSurfaceRenderElement<GlowRenderer>,
+    Surface = WaylandSurfaceRenderElement<GlowRenderer>,
     GlassOverlay = GlassOverlayElement<'a>,
     Window = SpaceRenderElements<GlowRenderer, WaylandSurfaceRenderElement<GlowRenderer>>,
     AppGlass = AppGlassElement<'a>,
     Wallpaper = WallpaperElement<'a>,
+}
+
+/// Zero-allocation 48-sample frametime ring buffer for the Liquid Glass Performance HUD & `vitrac bench`.
+pub struct FrametimeHistory {
+    ring: [f32; FRAMETIME_SAMPLES],
+    head: usize,
+    len: usize,
+    last_frame: Option<Instant>,
+}
+
+impl FrametimeHistory {
+    pub fn new() -> Self {
+        Self {
+            ring: [0.0; FRAMETIME_SAMPLES],
+            head: 0,
+            len: 0,
+            last_frame: None,
+        }
+    }
+
+    pub fn record(&mut self) {
+        let now = Instant::now();
+        if let Some(prev) = self.last_frame {
+            let ms = prev.elapsed().as_secs_f32() * 1000.0;
+            // Ignore long idle sleep gaps (> 250 ms) so event-driven 0%-CPU pauses don't skew active FPS.
+            if ms > 0.1 && ms < 250.0 {
+                self.ring[self.head] = ms;
+                self.head = (self.head + 1) % FRAMETIME_SAMPLES;
+                if self.len < FRAMETIME_SAMPLES {
+                    self.len += 1;
+                }
+            }
+        }
+        self.last_frame = Some(now);
+    }
+
+    pub fn stats(&self) -> (f32, f32, f32, [f32; FRAMETIME_SAMPLES], usize) {
+        let mut ordered = [0.0f32; FRAMETIME_SAMPLES];
+        if self.len == 0 {
+            return (0.0, 0.0, 0.0, ordered, 0);
+        }
+        let start = if self.len == FRAMETIME_SAMPLES { self.head } else { 0 };
+        let mut sum = 0.0f32;
+        let mut sorted = [0.0f32; FRAMETIME_SAMPLES];
+        for i in 0..self.len {
+            let v = self.ring[(start + i) % FRAMETIME_SAMPLES];
+            ordered[i] = v;
+            sorted[i] = v;
+            sum += v;
+        }
+        sorted[..self.len].sort_by(|a, b| a.total_cmp(b));
+        let avg = sum / self.len as f32;
+        let p99_idx = ((self.len as f32 * 0.99).ceil() as usize).saturating_sub(1).min(self.len - 1);
+        let p99 = sorted[p99_idx];
+        let fps = if avg > 0.05 { (1000.0 / avg).min(500.0) } else { 0.0 };
+        (fps, avg, p99, ordered, self.len)
+    }
 }
 
 pub struct VitraRuntime {
@@ -520,12 +583,16 @@ pub struct VitraRuntime {
     pub ui: RefCell<UiRenderer>,
     pub sys: SystemBridge,
     pub dbus: DbusHandle,
+    pub auth: AuthBridge,
     pub media: MediaStatus,
     pub start_time: Instant,
     pub last_tick: Instant,
     pub last_perf_log: Instant,
     pub output_scale: f64,
     pub ipc_server: Option<IpcServer>,
+    pub frametimes: FrametimeHistory,
+    pub vrr_active: bool,
+    pub last_direct_scanout: bool,
 
     // DRM damage / hardware cursor / native app glass tracking + diagnostics.
     pub wallpaper_id: Id,
@@ -550,12 +617,14 @@ impl VitraRuntime {
     #[allow(clippy::too_many_arguments)]
     pub fn init(
         display: Display<VitraState>,
-        state: VitraState,
+        mut state: VitraState,
         renderer: &mut GlowRenderer,
         wallpaper_path: Option<&Path>,
         sys: SystemBridge,
         dbus: DbusHandle,
+        auth: AuthBridge,
     ) -> Result<Self, String> {
+        state.shell.set_username(auth.username().to_owned());
         let (wallpaper, mut glass, ui) = renderer
             .with_context(|gl| {
                 let wp = WallpaperRenderer::new(Arc::clone(gl), wallpaper_path)?;
@@ -576,12 +645,16 @@ impl VitraRuntime {
             ui: RefCell::new(ui),
             sys,
             dbus,
+            auth,
             media: MediaStatus::default(),
             start_time: Instant::now(),
             last_tick: Instant::now(),
             last_perf_log: Instant::now(),
             output_scale: 1.0,
             ipc_server: None,
+            frametimes: FrametimeHistory::new(),
+            vrr_active: false,
+            last_direct_scanout: false,
             wallpaper_id: Id::new(),
             wallpaper_commit: CommitCounter::default(),
             app_glass_id: Id::new(),
@@ -601,6 +674,24 @@ impl VitraRuntime {
         })
     }
 
+    pub fn perf_snapshot(&self) -> PerfSnapshot {
+        let (fps, frame_ms_avg, frame_ms_p99, samples, sample_len) = self.frametimes.stats();
+        let glass_gpu_ms = self.glass.borrow().frame_stats.gpu_ms;
+        PerfSnapshot {
+            fps,
+            frame_ms_avg,
+            frame_ms_p99,
+            glass_gpu_ms,
+            rss_mb: process_rss_mb() as f32,
+            direct_scanout: self.last_direct_scanout,
+            vrr_active: self.vrr_active,
+            outputs_count: self.state.outputs.len(),
+            xwayland_active: self.state.xwayland_display.is_some(),
+            samples,
+            sample_len,
+        }
+    }
+
     /// Registers the Wayland listening socket, Wayland client fd, `zbus` D-Bus channel,
     /// Unix IPC socket (`vitrac`), and `inotify` config hot-reload watcher on `event_loop`.
     #[allow(clippy::too_many_arguments)]
@@ -609,6 +700,7 @@ impl VitraRuntime {
         socket: ListeningSocket,
         display: &mut Display<VitraState>,
         dbus_rx: smithay::reexports::calloop::channel::Channel<DbusEvent>,
+        auth_rx: smithay::reexports::calloop::channel::Channel<AuthResult>,
         socket_name: &str,
         config_path: &Path,
         get_rt: fn(&mut T) -> &mut VitraRuntime,
@@ -703,6 +795,26 @@ impl VitraRuntime {
             info!("Config: watching {} for live hot-reload (inotify)", config_path.display());
         }
 
+        // Asynchronous PAM / unix_chkpwd lock-screen verification results.
+        event_loop.handle().insert_source(auth_rx, move |event, _, data: &mut T| {
+            let rt = get_rt(data);
+            if let ChannelEvent::Msg(res) = event {
+                match res {
+                    AuthResult::Success => {
+                        info!("LockScreen: authentication succeeded — unlocking session");
+                        rt.state.shell.on_lock_auth_success();
+                        rt.state.sync_layout();
+                        rt.mark_shell_dirty();
+                    }
+                    AuthResult::Failed => {
+                        warn!("LockScreen: authentication failed");
+                        rt.state.shell.on_lock_auth_failed();
+                        rt.mark_shell_dirty();
+                    }
+                }
+            }
+        })?;
+
         Ok(ipc_server)
     }
 
@@ -741,6 +853,7 @@ impl VitraRuntime {
         match req {
             IpcRequest::Status => {
                 let g = self.glass.borrow();
+                let (fps, frame_ms_avg, frame_ms_p99, _, _) = self.frametimes.stats();
                 let ws: Vec<_> = self
                     .state
                     .layout
@@ -751,17 +864,41 @@ impl VitraRuntime {
                 IpcResponse::ok_data(serde_json::json!({
                     "wayland_display": self.state.socket_name,
                     "xwayland_display": self.state.xwayland_display,
+                    "outputs": self.state.outputs.len(),
                     "active_workspace": self.state.layout.active_workspace(),
                     "visible_workspaces": self.state.shell.visible_workspaces(),
                     "fullscreen": self.state.has_fullscreen(),
+                    "locked": self.state.is_locked(),
+                    "perf_hud": self.state.shell.is_perf_hud_open(),
                     "scratchpad_count": self.state.layout.scratchpad_count(),
                     "glass_quality": format!("{:?}", g.quality),
                     "glass_frost": g.glass_frost,
                     "gpu_ms": g.frame_stats.gpu_ms,
+                    "fps": fps,
+                    "frame_ms_avg": frame_ms_avg,
+                    "frame_ms_p99": frame_ms_p99,
                     "rss_mb": process_rss_mb(),
+                    "vrr_active": self.vrr_active,
                     "direct_scanout_frames": self.total_direct_scanout_frames,
                     "blurred_apps": self.state.blurred_surfaces.len(),
                     "workspaces": ws,
+                }))
+            }
+            IpcRequest::Bench => {
+                let g = self.glass.borrow();
+                let (fps, frame_ms_avg, frame_ms_p99, _, samples) = self.frametimes.stats();
+                IpcResponse::ok_data(serde_json::json!({
+                    "fps": fps,
+                    "frame_ms_avg": frame_ms_avg,
+                    "frame_ms_p99": frame_ms_p99,
+                    "samples": samples,
+                    "glass_gpu_ms": g.frame_stats.gpu_ms,
+                    "glass_quality": format!("{:?}", g.quality),
+                    "rss_mb": process_rss_mb(),
+                    "outputs": self.state.outputs.len(),
+                    "direct_scanout_frames": self.total_direct_scanout_frames,
+                    "vrr_active": self.vrr_active,
+                    "xwayland_display": self.state.xwayland_display,
                 }))
             }
             IpcRequest::Windows => IpcResponse::ok_data(self.state.windows_json()),
@@ -816,6 +953,20 @@ impl VitraRuntime {
                     self.state.shell.toggle_control_center();
                     self.mark_shell_dirty();
                     IpcResponse::ok_msg("toggled control center")
+                }
+                "perf" => {
+                    self.state.shell.toggle_perf_hud();
+                    self.mark_shell_dirty();
+                    IpcResponse::ok_msg("toggled performance HUD")
+                }
+                "lock" => {
+                    self.state.shell.lock();
+                    if let Some(kb) = self.state.seat.get_keyboard() {
+                        let serial = SERIAL_COUNTER.next_serial();
+                        kb.set_focus(&mut self.state, None, serial);
+                    }
+                    self.mark_shell_dirty();
+                    IpcResponse::ok_msg("session locked")
                 }
                 "power" => {
                     self.state.shell.toggle_power_dialog();
@@ -1017,6 +1168,10 @@ impl VitraRuntime {
             ShellAction::MediaPrev => self.dbus.send_media(MediaCmd::Previous),
             ShellAction::MediaPlayPause => self.dbus.send_media(MediaCmd::PlayPause),
             ShellAction::MediaNext => self.dbus.send_media(MediaCmd::Next),
+            ShellAction::VerifyLockPassword(pw) => {
+                self.auth.verify_password(pw);
+                self.mark_shell_dirty();
+            }
             ShellAction::QuitCompositor => {
                 self.state.running = false;
             }
@@ -1082,7 +1237,37 @@ impl VitraRuntime {
                             }
                         }
 
-                        // Hardware Volume / Media keys (work everywhere, pop Tahoe Liquid OSD!).
+                        // Built-in Liquid Glass Lock Screen captures ALL keyboard input exclusively!
+                        if state.shell.is_locked() {
+                            if key_state == KeyState::Pressed {
+                                match sym {
+                                    Keysym::Return => {
+                                        pending_action = state.shell.lock_submit();
+                                    }
+                                    Keysym::BackSpace => state.shell.lock_backspace(),
+                                    Keysym::Escape => state.shell.lock_clear(),
+                                    Keysym::u | Keysym::U if modifiers.ctrl => state.shell.lock_clear(),
+                                    _ => {
+                                        if !modifiers.ctrl && !modifiers.alt && !modifiers.logo {
+                                            if let Some(ch) = sym.key_char() {
+                                                state.shell.lock_push_char(ch);
+                                            }
+                                        }
+                                    }
+                                }
+                                shell_touched = true;
+                                state.needs_redraw = true;
+                                state.suppressed_keys.insert(keycode);
+                            }
+                            return FilterResult::Intercept(());
+                        }
+
+                        // External `ext-session-lock-v1` locker: bypass ALL WM shortcuts & forward straight to lock client!
+                        if state.external_lock_active {
+                            return FilterResult::Forward;
+                        }
+
+                        // Hardware Volume / Media keys (work everywhere, pop Liquid Glass OSD!).
                         if key_state == KeyState::Pressed {
                             match sym {
                                 Keysym::XF86_AudioRaiseVolume => {
@@ -1273,6 +1458,18 @@ impl VitraRuntime {
                                     state.needs_redraw = true;
                                     true
                                 }
+                                Keysym::p | Keysym::P => {
+                                    state.shell.toggle_perf_hud();
+                                    shell_touched = true;
+                                    state.needs_redraw = true;
+                                    true
+                                }
+                                Keysym::l | Keysym::L if modifiers.shift => {
+                                    state.shell.lock();
+                                    shell_touched = true;
+                                    state.needs_redraw = true;
+                                    true
+                                }
                                 Keysym::minus => {
                                     state.resize_focused(-0.05);
                                     shell_touched = true;
@@ -1351,9 +1548,10 @@ impl VitraRuntime {
                     return;
                 }
 
+                let (bound_w, bound_h) = self.state.total_logical_bounds();
                 let mut pos = self.state.pointer_location;
-                pos.x = (pos.x + delta.x).clamp(0.0, (logical_w - 1.0).max(0.0));
-                pos.y = (pos.y + delta.y).clamp(0.0, (logical_h - 1.0).max(0.0));
+                pos.x = (pos.x + delta.x).clamp(0.0, (bound_w - 1.0).max(0.0));
+                pos.y = (pos.y + delta.y).clamp(0.0, (bound_h - 1.0).max(0.0));
                 self.handle_pointer_position(pos, logical_w, logical_h, event.time_msec());
                 // Mark only cursor dirty (NOT primary plane!) so DRM Hardware Cursor moves at 0.00 ms GPU!
                 self.state.cursor_dirty = true;
@@ -1560,25 +1758,28 @@ impl VitraRuntime {
         }
     }
 
-    /// Builds the ordered front-to-back render element list for Smithay's `DrmCompositor`:
-    /// `[Cursor (Hardware Plane!), GlassOverlay, Windows + Popups, Wallpaper]`.
+    /// Builds the ordered front-to-back render element list for Smithay's `DrmCompositor`
+    /// on a specific `output` (supports single and multi-monitor DRM/KMS!).
     ///
-    /// - During pure fullscreen (no shell overlays), omits `GlassOverlay` & `Wallpaper` so
-    ///   `DrmCompositor` engages **Zero-Copy Direct Scanout** automatically!
-    /// - When only the mouse moves over windows, `GlassOverlay` & `Wallpaper` commits do NOT
-    ///   change, so `DrmCompositor` updates ONLY the **DRM Hardware Cursor Plane** (0.00 ms GPU!).
-    pub fn build_drm_elements<'a>(
+    /// Order: `[Cursor (Hardware Plane), GlassOverlay / LockScreen, Top/Overlay Layers, Windows, AppGlass, Bottom/Background Layers, Wallpaper]`.
+    pub fn build_drm_elements_for_output<'a>(
         &'a mut self,
         renderer: &mut GlowRenderer,
+        output: &Output,
+        output_origin: Point<i32, Logical>,
         phys_size: Size<i32, Physical>,
+        is_primary: bool,
     ) -> Vec<VitraDrmElement<'a>> {
         let scale_f64 = self.output_scale;
         let scale = Scale::from(scale_f64);
         let logical_w = phys_size.w as f32 / scale_f64 as f32;
         let logical_h = phys_size.h as f32 / scale_f64 as f32;
         let elapsed = self.start_time.elapsed().as_secs_f32();
-        let has_fullscreen = self.state.has_fullscreen();
-        let show_shell = !has_fullscreen || self.state.shell.has_visible_overlay();
+        let has_fullscreen = is_primary && self.state.has_fullscreen();
+        let locked_internal = self.state.shell.is_locked();
+        let locked_external = self.state.external_lock_active;
+        let show_shell = is_primary && !locked_external && (!has_fullscreen || self.state.shell.has_visible_overlay());
+        let perf_snap = self.perf_snapshot();
 
         // 1. Pre-compute shell snapshot & build shell frame cleanly before borrowing `self`.
         if show_shell {
@@ -1623,77 +1824,116 @@ impl VitraRuntime {
                 placements,
                 system: system_status,
                 media: &self.media,
+                perf: perf_snap,
                 left_darkness: left_d,
                 center_darkness: center_d,
                 right_darkness: right_d,
                 launcher_darkness: launch_d,
                 cc_darkness: cc_d,
             };
-            // Build frame into `self.state.shell`'s reusable internal buffers.
             let _ = state.shell.build_frame(&snap);
         }
 
-        let shell_changed = std::mem::replace(&mut self.shell_dirty_for_drm, false);
-        self.last_drm_perf.set((0, 0, 0, 0));
+        let shell_changed = if is_primary {
+            std::mem::replace(&mut self.shell_dirty_for_drm, false)
+        } else {
+            false
+        };
+        if is_primary {
+            self.last_drm_perf.set((0, 0, 0, 0));
+        }
 
-        let mut elements: Vec<VitraDrmElement<'a>> = Vec::with_capacity(16);
+        let mut elements: Vec<VitraDrmElement<'a>> = Vec::with_capacity(20);
 
-        // 2. Hardware Cursor Plane element (front-most, `Kind::Cursor`).
-        let cursor_phys = self.state.pointer_location.to_physical(scale);
-        match &self.state.cursor_status {
-            CursorImageStatus::Hidden => {}
-            CursorImageStatus::Surface(surf) => {
-                let hotspot = with_states(surf, |states| {
-                    states
-                        .data_map
-                        .get::<CursorImageSurfaceData>()
-                        .map(|d| d.lock().unwrap().hotspot)
-                        .unwrap_or_default()
-                });
-                let loc: Point<i32, Physical> = (
-                    cursor_phys.x.round() as i32 - (hotspot.x as f64 * scale_f64).round() as i32,
-                    cursor_phys.y.round() as i32 - (hotspot.y as f64 * scale_f64).round() as i32,
-                )
-                    .into();
-                let cursor_elems: Vec<WaylandSurfaceRenderElement<GlowRenderer>> =
-                    render_elements_from_surface_tree(renderer, surf, loc, scale, 1.0, Kind::Cursor);
-                for ce in cursor_elems {
-                    elements.push(VitraDrmElement::CursorSurf(ce));
+        // 2. Hardware Cursor Plane element (only on the output currently containing the pointer!).
+        let rel_ptr: Point<f64, Logical> = (
+            self.state.pointer_location.x - output_origin.x as f64,
+            self.state.pointer_location.y - output_origin.y as f64,
+        )
+            .into();
+        let ptr_on_output = rel_ptr.x >= 0.0
+            && rel_ptr.y >= 0.0
+            && rel_ptr.x < logical_w as f64
+            && rel_ptr.y < logical_h as f64;
+        if ptr_on_output {
+            let cursor_phys = rel_ptr.to_physical(scale);
+            match &self.state.cursor_status {
+                CursorImageStatus::Hidden => {}
+                CursorImageStatus::Surface(surf) => {
+                    let hotspot = with_states(surf, |states| {
+                        states
+                            .data_map
+                            .get::<CursorImageSurfaceData>()
+                            .map(|d| d.lock().unwrap().hotspot)
+                            .unwrap_or_default()
+                    });
+                    let loc: Point<i32, Physical> = (
+                        cursor_phys.x.round() as i32 - (hotspot.x as f64 * scale_f64).round() as i32,
+                        cursor_phys.y.round() as i32 - (hotspot.y as f64 * scale_f64).round() as i32,
+                    )
+                        .into();
+                    let cursor_elems: Vec<WaylandSurfaceRenderElement<GlowRenderer>> =
+                        render_elements_from_surface_tree(renderer, surf, loc, scale, 1.0, Kind::Cursor);
+                    for ce in cursor_elems {
+                        elements.push(VitraDrmElement::Surface(ce));
+                    }
+                }
+                CursorImageStatus::Named(_) => {
+                    if let Ok(elem) = MemoryRenderBufferRenderElement::from_buffer(
+                        renderer,
+                        cursor_phys,
+                        &self.default_cursor_buf,
+                        None,
+                        None,
+                        None,
+                        Kind::Cursor,
+                    ) {
+                        elements.push(VitraDrmElement::CursorMem(elem));
+                    }
                 }
             }
-            CursorImageStatus::Named(_) => {
-                if let Ok(elem) = MemoryRenderBufferRenderElement::from_buffer(
-                    renderer,
-                    cursor_phys,
-                    &self.default_cursor_buf,
-                    None,
-                    None,
-                    None,
-                    Kind::Cursor,
-                ) {
-                    elements.push(VitraDrmElement::CursorMem(elem));
-                }
-            }
         }
 
-        // Move any pending screencopy / screenshot requests into `RefCell` buffers for GL capture.
-        if !self.state.pending_screencopies.is_empty() {
-            self.capture_screencopies
-                .borrow_mut()
-                .append(&mut self.state.pending_screencopies);
+        // External `ext-session-lock-v1` locker: render ONLY the client lock surface (conceal ALL windows!).
+        if locked_external {
+            if let Some(lock_surf) = self.state.external_lock_surfaces.get(&output.name()) {
+                let lock_elems: Vec<WaylandSurfaceRenderElement<GlowRenderer>> =
+                    render_elements_from_surface_tree(
+                        renderer,
+                        lock_surf.wl_surface(),
+                        (0, 0),
+                        scale,
+                        1.0,
+                        Kind::Unspecified,
+                    );
+                for le in lock_elems {
+                    elements.push(VitraDrmElement::Surface(le));
+                }
+            }
+            return elements;
         }
-        if !self.state.pending_screenshots.is_empty() {
-            self.capture_screenshots
-                .borrow_mut()
-                .append(&mut self.state.pending_screenshots);
+
+        // Move any pending screencopy / screenshot requests into `RefCell` buffers for GL capture (primary).
+        if is_primary {
+            if !self.state.pending_screencopies.is_empty() {
+                self.capture_screencopies
+                    .borrow_mut()
+                    .append(&mut self.state.pending_screencopies);
+            }
+            if !self.state.pending_screenshots.is_empty() {
+                self.capture_screenshots
+                    .borrow_mut()
+                    .append(&mut self.state.pending_screenshots);
+            }
         }
-        let has_capture = !self.capture_screencopies.borrow().is_empty()
-            || !self.capture_screenshots.borrow().is_empty();
+        let has_capture = is_primary
+            && (!self.capture_screencopies.borrow().is_empty()
+                || !self.capture_screenshots.borrow().is_empty());
         if has_capture {
             self.glass_commit.increment();
         }
 
-        // 3. Liquid Glass + UI Overlay element (or capture-only overlay during fullscreen screenshot!).
+        // 3. Liquid Glass + UI Overlay (or built-in Liquid Glass Lock Screen when locked!).
         if show_shell || has_capture {
             let (base_glass, base_ui, lens_glass) = if show_shell {
                 self.state.shell.last_frame_slices()
@@ -1721,38 +1961,87 @@ impl VitraRuntime {
             }
         }
 
-        // 4. Wayland windows & popups (front-to-back).
-        if let Ok(space_elems) =
-            self.state
-                .space
-                .render_elements_for_output(renderer, &self.state.output, 1.0)
-        {
-            for elem in space_elems {
-                elements.push(VitraDrmElement::Window(elem));
+        // When built-in Liquid Glass Lock Screen is active, conceal ALL windows & layer surfaces!
+        if !locked_internal {
+            // 3b. `wlr-layer-shell` Overlay & Top layers.
+            {
+                let map = layer_map_for_output(output);
+                for layer in [WlrLayer::Overlay, WlrLayer::Top] {
+                    for ls in map.layers_on(layer) {
+                        if let Some(geo) = map.layer_geometry(ls) {
+                            let loc = geo.loc.to_physical_precise_round(scale);
+                            for elem in render_elements_from_surface_tree(
+                                renderer,
+                                ls.wl_surface(),
+                                loc,
+                                scale,
+                                1.0,
+                                Kind::Unspecified,
+                            ) {
+                                elements.push(VitraDrmElement::Surface(elem));
+                            }
+                        }
+                    }
+                }
             }
-        }
 
-        // 4b. Native Liquid Glass backdrops behind blurred translucent apps (`org_kde_kwin_blur_manager`).
-        self.state.collect_blurred_window_glass(&mut self.app_glass_buf);
-        if !self.app_glass_buf.is_empty() {
-            if shell_changed {
-                self.app_glass_commit.increment();
+            // 4. Wayland & XWayland windows + popups (front-to-back).
+            if let Ok(space_elems) =
+                self.state
+                    .space
+                    .render_elements_for_output(renderer, output, 1.0)
+            {
+                for elem in space_elems {
+                    elements.push(VitraDrmElement::Window(elem));
+                }
             }
-            elements.push(VitraDrmElement::AppGlass(AppGlassElement {
-                id: self.app_glass_id.clone(),
-                commit: self.app_glass_commit,
-                size: phys_size,
-                scale: scale_f64 as f32,
-                elapsed,
-                y_down_fbo: true,
-                panels: &self.app_glass_buf,
-                wallpaper: &self.wallpaper,
-                glass: &self.glass,
-            }));
+
+            // 4b. Native Liquid Glass backdrops behind blurred translucent apps (primary output).
+            if is_primary {
+                self.state.collect_blurred_window_glass(&mut self.app_glass_buf);
+                if !self.app_glass_buf.is_empty() {
+                    if shell_changed {
+                        self.app_glass_commit.increment();
+                    }
+                    elements.push(VitraDrmElement::AppGlass(AppGlassElement {
+                        id: self.app_glass_id.clone(),
+                        commit: self.app_glass_commit,
+                        size: phys_size,
+                        scale: scale_f64 as f32,
+                        elapsed,
+                        y_down_fbo: true,
+                        panels: &self.app_glass_buf,
+                        wallpaper: &self.wallpaper,
+                        glass: &self.glass,
+                    }));
+                }
+            }
+
+            // 4c. `wlr-layer-shell` Bottom & Background layers (e.g. swaybg / swww).
+            {
+                let map = layer_map_for_output(output);
+                for layer in [WlrLayer::Bottom, WlrLayer::Background] {
+                    for ls in map.layers_on(layer) {
+                        if let Some(geo) = map.layer_geometry(ls) {
+                            let loc = geo.loc.to_physical_precise_round(scale);
+                            for elem in render_elements_from_surface_tree(
+                                renderer,
+                                ls.wl_surface(),
+                                loc,
+                                scale,
+                                1.0,
+                                Kind::Unspecified,
+                            ) {
+                                elements.push(VitraDrmElement::Surface(elem));
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         // 5. Opaque baked wallpaper (omitted in pure fullscreen when no app glass needs backdrop!).
-        if !has_fullscreen || !self.app_glass_buf.is_empty() {
+        if locked_internal || !has_fullscreen || !self.app_glass_buf.is_empty() {
             elements.push(VitraDrmElement::Wallpaper(WallpaperElement {
                 id: self.wallpaper_id.clone(),
                 commit: self.wallpaper_commit,
@@ -1766,6 +2055,8 @@ impl VitraRuntime {
     }
 
     pub fn record_drm_frame_diag(&mut self, primary_redrawn: bool, direct_scanout: bool) {
+        self.frametimes.record();
+        self.last_direct_scanout = direct_scanout;
         if direct_scanout {
             self.drm_direct_scanout_frames += 1;
             self.total_direct_scanout_frames += 1;
@@ -1810,11 +2101,15 @@ impl VitraRuntime {
         y_down_fbo: bool,
         draw_cursor: bool,
     ) -> Result<SyncPoint, String> {
+        self.frametimes.record();
+        let perf_snap = self.perf_snapshot();
         let scale = Scale::from(self.output_scale);
         let logical_w = size.w as f32 / self.output_scale as f32;
         let logical_h = size.h as f32 / self.output_scale as f32;
         let elapsed = self.start_time.elapsed().as_secs_f32();
         let has_fullscreen = self.state.has_fullscreen();
+        let locked_internal = self.state.shell.is_locked();
+        let locked_external = self.state.external_lock_active;
 
         let (gpu_ms, quality, left_d, center_d, right_d, launch_d, cc_d) = {
             let g = self.glass.borrow();
@@ -1837,20 +2132,74 @@ impl VitraRuntime {
             gpu_ms,
         };
 
-        let space_elements = self
-            .state
-            .space
-            .render_elements_for_output(renderer, &self.state.output, 1.0)
-            .unwrap_or_default();
+        let space_elements = if locked_internal || locked_external {
+            Vec::new()
+        } else {
+            self.state
+                .space
+                .render_elements_for_output(renderer, &self.state.output, 1.0)
+                .unwrap_or_default()
+        };
+
+        let mut layer_below: Vec<WaylandSurfaceRenderElement<GlowRenderer>> = Vec::new();
+        let mut layer_above: Vec<WaylandSurfaceRenderElement<GlowRenderer>> = Vec::new();
+        if locked_external {
+            if let Some(ls) = self.state.external_lock_surfaces.get(&self.state.output.name()) {
+                layer_above.extend(render_elements_from_surface_tree(
+                    renderer,
+                    ls.wl_surface(),
+                    (0, 0),
+                    scale,
+                    1.0,
+                    Kind::Unspecified,
+                ));
+            }
+        } else if !locked_internal {
+            let map = layer_map_for_output(&self.state.output);
+            for layer in [WlrLayer::Background, WlrLayer::Bottom] {
+                for ls in map.layers_on(layer) {
+                    if let Some(geo) = map.layer_geometry(ls) {
+                        let loc = geo.loc.to_physical_precise_round(scale);
+                        layer_below.extend(render_elements_from_surface_tree(
+                            renderer,
+                            ls.wl_surface(),
+                            loc,
+                            scale,
+                            1.0,
+                            Kind::Unspecified,
+                        ));
+                    }
+                }
+            }
+            for layer in [WlrLayer::Top, WlrLayer::Overlay] {
+                for ls in map.layers_on(layer) {
+                    if let Some(geo) = map.layer_geometry(ls) {
+                        let loc = geo.loc.to_physical_precise_round(scale);
+                        layer_above.extend(render_elements_from_surface_tree(
+                            renderer,
+                            ls.wl_surface(),
+                            loc,
+                            scale,
+                            1.0,
+                            Kind::Unspecified,
+                        ));
+                    }
+                }
+            }
+        }
 
         let full_damage = [Rectangle::from_size(size)];
         let mut frame = renderer
             .render(framebuffer, size, transform)
             .map_err(|e| format!("renderer.render failed: {e}"))?;
 
-        // 1. Opaque baked wallpaper + optional native Liquid Glass behind blurred apps (`org_kde_kwin_blur_manager`).
-        self.state.collect_blurred_window_glass(&mut self.app_glass_buf);
-        if !has_fullscreen || !self.app_glass_buf.is_empty() {
+        // 1. Opaque baked wallpaper + optional native Liquid Glass behind blurred apps.
+        if !locked_internal && !locked_external {
+            self.state.collect_blurred_window_glass(&mut self.app_glass_buf);
+        } else {
+            self.app_glass_buf.clear();
+        }
+        if locked_internal || !has_fullscreen || !self.app_glass_buf.is_empty() {
             let _ = frame.with_context(|gl| {
                 let guard = GlStateGuard::capture(Arc::clone(gl));
                 let draw_fbo = guard.draw_fbo();
@@ -1873,11 +2222,22 @@ impl VitraRuntime {
             });
         }
 
-        // 2. Live Wayland windows & popups (back-to-front).
+        // 2. Background/Bottom layer-shell surfaces, live windows, and Top/Overlay/Lock surfaces.
+        for elem in layer_below.iter().rev() {
+            let _ = elem.draw(&mut frame, elem.src(), elem.geometry(scale), &full_damage, &[]);
+        }
         for elem in space_elements.iter().rev() {
             let src = elem.src();
             let dst = elem.geometry(scale);
             let _ = elem.draw(&mut frame, src, dst, &full_damage, &[]);
+        }
+        for elem in layer_above.iter().rev() {
+            let _ = elem.draw(&mut frame, elem.src(), elem.geometry(scale), &full_damage, &[]);
+        }
+
+        if locked_external {
+            self.state.confirm_external_lock_if_pending();
+            return frame.finish().map_err(|e| format!("frame finish error: {e}"));
         }
 
         // 3. Build shell frame using borrowed references (zero per-frame clones!).
@@ -1900,6 +2260,7 @@ impl VitraRuntime {
             placements,
             system: system_status,
             media: &self.media,
+            perf: perf_snap,
             left_darkness: left_d,
             center_darkness: center_d,
             right_darkness: right_d,
@@ -2043,11 +2404,29 @@ impl VitraRuntime {
     }
 
     pub fn send_frame_callbacks(&self) {
+        for out in &self.state.outputs {
+            self.send_frame_callbacks_for_output(out);
+        }
+    }
+
+    pub fn send_frame_callbacks_for_output(&self, output: &Output) {
         let now_dur = self.start_time.elapsed();
-        let output = &self.state.output;
         self.state.space.elements().for_each(|window| {
             window.send_frame(output, now_dur, Some(Duration::ZERO), |_, _| Some(output.clone()));
         });
+        let map = layer_map_for_output(output);
+        for ls in map.layers() {
+            ls.send_frame(output, now_dur, Some(Duration::ZERO), |_, _| Some(output.clone()));
+        }
+        if let Some(lock_surf) = self.state.external_lock_surfaces.get(&output.name()) {
+            smithay::desktop::utils::send_frames_surface_tree(
+                lock_surf.wl_surface(),
+                output,
+                now_dur,
+                Some(Duration::ZERO),
+                |_, _| Some(output.clone()),
+            );
+        }
     }
 }
 
