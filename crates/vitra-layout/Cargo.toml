@@ -1,0 +1,8 @@
+[package]
+name = "vitra-layout"
+description = "Pure-Rust BSP/dwindle tiling layout and workspace manager for Vitra"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]

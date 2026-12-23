@@ -1,0 +1,11 @@
+[package]
+name = "vitra-shell"
+description = "Built-in Liquid Glass desktop shell UI for the Vitra Wayland compositor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+libc.workspace = true
+vitra-glass = { path = "../vitra-glass" }
+vitra-layout = { path = "../vitra-layout" }

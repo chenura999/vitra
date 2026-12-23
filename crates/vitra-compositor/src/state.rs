@@ -1,0 +1,1323 @@
+//! Core Smithay Wayland compositor state integrating `vitra-layout` and `vitra-shell`.
+//!
+//! Battle-tested daily-driver Wayland protocols enabled:
+//! - `wl_compositor` / `wl_shm` / `zwp_linux_dmabuf_v1` / `wp_linux_drm_syncobj_manager_v1`
+//! - `xdg-shell` (toplevels, fullscreen, maximize, and full `PopupManager` grabs + unconstraining)
+//! - `xdg-decoration` (server-side mode for clean tiling)
+//! - `wp_viewporter` + `wp_fractional_scale_manager_v1`
+//! - `zwp_primary_selection_device_manager_v1` (middle-click paste)
+//! - `xdg_activation_v1` (focus handoff across apps)
+//! - `wp_cursor_shape_manager_v1` + client surface/hidden cursors
+//! - `zwp_relative_pointer_manager_v1` + `zwp_pointer_constraints_v1` (3D apps & games)
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+
+use smithay::{
+    backend::{
+        allocator::dmabuf::Dmabuf,
+        drm::DrmDeviceFd,
+        renderer::glow::GlowRenderer,
+    },
+    delegate_compositor, delegate_cursor_shape, delegate_data_device, delegate_dmabuf,
+    delegate_drm_syncobj, delegate_fractional_scale, delegate_output, delegate_pointer_constraints,
+    delegate_primary_selection, delegate_relative_pointer, delegate_seat, delegate_shm,
+    delegate_viewporter, delegate_xdg_activation, delegate_xdg_decoration, delegate_xdg_shell,
+    desktop::{
+        PopupKeyboardGrab, PopupKind, PopupManager, PopupPointerGrab, PopupUngrabStrategy, Space,
+        Window, find_popup_root_surface, get_popup_toplevel_coords,
+    },
+    input::{
+        Seat, SeatHandler, SeatState,
+        keyboard::{Keycode, ModifiersState, XkbConfig},
+        pointer::{CursorImageStatus, PointerHandle},
+    },
+    output::Output,
+    reexports::{
+        wayland_protocols::xdg::{
+            decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as DecorationMode,
+            shell::server::xdg_toplevel,
+        },
+        wayland_server::{
+            Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource,
+            backend::{ClientData, ClientId, DisconnectReason, GlobalId, ObjectId},
+            protocol::{wl_buffer, wl_output, wl_seat, wl_surface::WlSurface},
+        },
+    },
+    utils::{Logical, Point, Rectangle, SERIAL_COUNTER, Serial},
+    wayland::{
+        buffer::BufferHandler,
+        compositor::{
+            CompositorClientState, CompositorHandler, CompositorState, get_parent,
+            is_sync_subsurface, with_states,
+        },
+        cursor_shape::CursorShapeManagerState,
+        dmabuf::{DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier},
+        drm_syncobj::{DrmSyncobjHandler, DrmSyncobjState},
+        fractional_scale::{
+            FractionalScaleHandler, FractionalScaleManagerState, with_fractional_scale,
+        },
+        output::{OutputHandler, OutputManagerState},
+        pointer_constraints::{
+            PointerConstraintsHandler, PointerConstraintsState, with_pointer_constraint,
+        },
+        relative_pointer::RelativePointerManagerState,
+        selection::{
+            SelectionHandler,
+            data_device::{
+                ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, ServerDndGrabHandler,
+            },
+            primary_selection::{PrimarySelectionHandler, PrimarySelectionState},
+        },
+        shell::xdg::{
+            PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
+            XdgToplevelSurfaceData,
+            decoration::{XdgDecorationHandler, XdgDecorationState},
+        },
+        shm::{ShmHandler, ShmState},
+        viewporter::ViewporterState,
+        xdg_activation::{
+            XdgActivationHandler, XdgActivationState, XdgActivationToken, XdgActivationTokenData,
+        },
+    },
+};
+use tracing::{info, warn};
+use vitra_glass::{Spring2d, Tuning, vec2};
+use vitra_layout::{Direction, LayoutRect, WindowId, WindowPlacement, WorkspaceManager};
+use vitra_shell::LiquidShell;
+
+use crate::config::VitraConfig;
+use crate::screencopy::{PendingScreencopy, create_screencopy_global};
+
+#[derive(Default)]
+pub struct ClientState {
+    pub compositor_state: CompositorClientState,
+}
+
+impl ClientData for ClientState {
+    fn initialized(&self, _client_id: ClientId) {}
+    fn disconnected(&self, _client_id: ClientId, _reason: DisconnectReason) {}
+}
+
+pub struct WindowDrag {
+    pub id: WindowId,
+    pub initial_window_loc: Point<i32, Logical>,
+    pub initial_pointer_loc: Point<f64, Logical>,
+}
+
+/// Primary compositor modifier key (`Alt` in nested Hyprland mode, `Super` on bare-metal TTY).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompMod {
+    Alt,
+    Super,
+}
+
+impl CompMod {
+    #[inline]
+    pub fn is_held(self, mods: &ModifiersState) -> bool {
+        match self {
+            CompMod::Alt => mods.alt,
+            CompMod::Super => mods.logo,
+        }
+    }
+
+    #[inline]
+    pub fn label(self) -> &'static str {
+        match self {
+            CompMod::Alt => "Alt",
+            CompMod::Super => "Super",
+        }
+    }
+}
+
+pub struct VitraState {
+    pub display_handle: DisplayHandle,
+    pub socket_name: String,
+    pub compositor_state: CompositorState,
+    pub xdg_shell_state: XdgShellState,
+    #[allow(dead_code)]
+    pub xdg_decoration_state: XdgDecorationState,
+    pub shm_state: ShmState,
+    pub dmabuf_state: DmabufState,
+    pub dmabuf_global: Option<DmabufGlobal>,
+    pub drm_syncobj_state: Option<DrmSyncobjState>,
+    #[allow(dead_code)]
+    pub output_manager_state: OutputManagerState,
+    pub seat_state: SeatState<Self>,
+    pub data_device_state: DataDeviceState,
+    pub primary_selection_state: PrimarySelectionState,
+    pub xdg_activation_state: XdgActivationState,
+    #[allow(dead_code)]
+    pub viewporter_state: ViewporterState,
+    #[allow(dead_code)]
+    pub fractional_scale_state: FractionalScaleManagerState,
+    #[allow(dead_code)]
+    pub cursor_shape_state: CursorShapeManagerState,
+    #[allow(dead_code)]
+    pub relative_pointer_state: RelativePointerManagerState,
+    #[allow(dead_code)]
+    pub pointer_constraints_state: PointerConstraintsState,
+    #[allow(dead_code)]
+    pub blur_manager_global: GlobalId,
+    #[allow(dead_code)]
+    pub screencopy_global: GlobalId,
+    /// `wl_surface` object IDs that requested native Liquid Glass backdrop via `org_kde_kwin_blur_manager` or `[[window_rule]]`.
+    pub blurred_surfaces: HashSet<ObjectId>,
+    pub pending_screencopies: Vec<PendingScreencopy>,
+    pub pending_screenshots: Vec<PathBuf>,
+
+    pub seat: Seat<Self>,
+    pub space: Space<Window>,
+    pub popups: PopupManager,
+    pub output: Output,
+    pub xwayland_display: Option<String>,
+    pub ipc_socket_path: Option<PathBuf>,
+
+    /// Live hot-reloadable configuration (`~/.config/vitra/vitra.toml`).
+    pub config: VitraConfig,
+    pub config_path: PathBuf,
+
+    /// Modular layout engine + built-in Liquid Glass shell.
+    pub layout: WorkspaceManager,
+    pub shell: LiquidShell,
+
+    /// Bidirectional tracking between `vitra-layout::WindowId` and Smithay `Window`.
+    windows: HashMap<WindowId, Window>,
+    window_springs: HashMap<WindowId, Spring2d>,
+    rules_applied: HashSet<WindowId>,
+    last_configured: HashMap<WindowId, (LayoutRect, bool, bool, bool)>,
+    next_window_id: u64,
+    pub cached_placements: Vec<WindowPlacement>,
+    pub focused_title_cache: String,
+
+    pub pointer_location: Point<f64, Logical>,
+    pub cursor_status: CursorImageStatus,
+    pub cursor_dirty: bool,
+    pub window_drag: Option<WindowDrag>,
+    pub comp_mod: CompMod,
+    pub mod_held: bool,
+    pub suppressed_keys: HashSet<Keycode>,
+    /// Pointer buttons whose `Pressed` event was forwarded to a Wayland client
+    /// (prevents stray button-release warnings when a press was consumed by the shell).
+    pub client_pressed_buttons: HashSet<u32>,
+    pub running: bool,
+    pub needs_redraw: bool,
+
+    pub dmabuf_import_fn: Option<Box<dyn FnMut(Dmabuf) -> bool>>,
+}
+
+impl VitraState {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        display_handle: DisplayHandle,
+        socket_name: String,
+        output: Output,
+        width: f32,
+        height: f32,
+        comp_mod: CompMod,
+        initial_volume: f32,
+        config: VitraConfig,
+        config_path: PathBuf,
+    ) -> Self {
+        let compositor_state = CompositorState::new::<Self>(&display_handle);
+        let xdg_shell_state = XdgShellState::new::<Self>(&display_handle);
+        let xdg_decoration_state = XdgDecorationState::new::<Self>(&display_handle);
+        let shm_state = ShmState::new::<Self>(&display_handle, vec![]);
+        let dmabuf_state = DmabufState::new();
+        let output_manager_state = OutputManagerState::new_with_xdg_output::<Self>(&display_handle);
+        let data_device_state = DataDeviceState::new::<Self>(&display_handle);
+        let primary_selection_state = PrimarySelectionState::new::<Self>(&display_handle);
+        let xdg_activation_state = XdgActivationState::new::<Self>(&display_handle);
+        let viewporter_state = ViewporterState::new::<Self>(&display_handle);
+        let fractional_scale_state = FractionalScaleManagerState::new::<Self>(&display_handle);
+        let cursor_shape_state = CursorShapeManagerState::new::<Self>(&display_handle);
+        let relative_pointer_state = RelativePointerManagerState::new::<Self>(&display_handle);
+        let pointer_constraints_state = PointerConstraintsState::new::<Self>(&display_handle);
+        let blur_manager_global = display_handle.create_global::<
+            Self,
+            wayland_protocols_plasma::blur::server::org_kde_kwin_blur_manager::OrgKdeKwinBlurManager,
+            _,
+        >(1, ());
+        let screencopy_global = create_screencopy_global(&display_handle);
+
+        let mut seat_state = SeatState::new();
+        let mut seat = seat_state.new_wl_seat(&display_handle, "vitra-seat0");
+        seat.add_keyboard(XkbConfig::default(), 250, 30)
+            .expect("failed to initialize XKB keyboard");
+        seat.add_pointer();
+
+        let mut space = Space::default();
+        space.map_output(&output, (0, 0));
+
+        let layout_cfg = config.layout.to_layout_config();
+        let initial_frost = config.glass.frost.clamp(0.0, 1.0);
+
+        Self {
+            display_handle,
+            socket_name,
+            compositor_state,
+            xdg_shell_state,
+            xdg_decoration_state,
+            shm_state,
+            dmabuf_state,
+            dmabuf_global: None,
+            drm_syncobj_state: None,
+            output_manager_state,
+            seat_state,
+            data_device_state,
+            primary_selection_state,
+            xdg_activation_state,
+            viewporter_state,
+            fractional_scale_state,
+            cursor_shape_state,
+            relative_pointer_state,
+            pointer_constraints_state,
+            blur_manager_global,
+            screencopy_global,
+            blurred_surfaces: HashSet::new(),
+            pending_screencopies: Vec::new(),
+            pending_screenshots: Vec::new(),
+            seat,
+            space,
+            popups: PopupManager::default(),
+            output,
+            xwayland_display: None,
+            ipc_socket_path: None,
+            config,
+            config_path,
+            layout: WorkspaceManager::new(width.round() as i32, height.round() as i32, layout_cfg),
+            shell: LiquidShell::new(width, height, initial_volume, initial_frost),
+            windows: HashMap::new(),
+            window_springs: HashMap::new(),
+            rules_applied: HashSet::new(),
+            last_configured: HashMap::new(),
+            next_window_id: 1,
+            cached_placements: Vec::new(),
+            focused_title_cache: String::new(),
+            pointer_location: Point::from((width as f64 * 0.5, height as f64 * 0.5)),
+            cursor_status: CursorImageStatus::default_named(),
+            cursor_dirty: true,
+            window_drag: None,
+            comp_mod,
+            mod_held: false,
+            suppressed_keys: HashSet::new(),
+            client_pressed_buttons: HashSet::new(),
+            running: true,
+            needs_redraw: true,
+            dmabuf_import_fn: None,
+        }
+    }
+
+    pub fn init_dmabuf(&mut self, renderer: &GlowRenderer) {
+        let formats = smithay::backend::renderer::ImportDma::dmabuf_formats(renderer);
+        let global = self
+            .dmabuf_state
+            .create_global::<Self>(&self.display_handle, formats);
+        self.dmabuf_global = Some(global);
+    }
+
+    /// Advertises `wp_linux_drm_syncobj_manager_v1` (explicit sync) for flicker-free NVIDIA clients.
+    pub fn init_explicit_sync(&mut self, drm_fd: DrmDeviceFd) {
+        self.drm_syncobj_state = Some(DrmSyncobjState::new::<Self>(&self.display_handle, drm_fd));
+        info!("Wayland: advertised wp_linux_drm_syncobj_manager_v1 (NVIDIA explicit sync)");
+    }
+
+    pub fn on_output_resized(&mut self, w: i32, h: i32) {
+        self.layout.set_output_size(w, h);
+        // Notify existing fractional-scale surfaces of the updated output scale.
+        let frac_scale = self.output.current_scale().fractional_scale();
+        for win in self.windows.values() {
+            if let Some(tl) = win.toplevel() {
+                with_states(tl.wl_surface(), |states| {
+                    with_fractional_scale(states, |fs| {
+                        fs.set_preferred_scale(frac_scale);
+                    });
+                });
+            }
+        }
+        self.sync_layout();
+    }
+
+    #[inline]
+    pub fn has_fullscreen(&self) -> bool {
+        self.layout.active_fullscreen().is_some()
+    }
+
+    /// Synchronizes `Space`, `xdg_toplevel` configure sizes, and keyboard focus
+    /// with the active workspace in `vitra-layout`.
+    pub fn sync_layout(&mut self) {
+        let placements = self.layout.active_placements();
+        let visible: HashSet<WindowId> = placements.iter().map(|p| p.id).collect();
+
+        // 1. Unmap windows belonging to inactive workspaces (or occluded by fullscreen) from `Space`.
+        for (&id, win) in &self.windows {
+            if !visible.contains(&id) {
+                self.space.unmap_elem(win);
+            }
+        }
+
+        // 2. Map & position visible windows (tiled first, then floating/fullscreen on top) and configure sizes.
+        let mut focused_surface: Option<WlSurface> = None;
+        let animate = self.config.layout.animate_windows;
+        for pl in &placements {
+            let Some(win) = self.windows.get(&pl.id).cloned() else { continue };
+            let target_pos = vec2(pl.rect.x as f32, pl.rect.y as f32);
+            let is_dragged = self.window_drag.as_ref().is_some_and(|d| d.id == pl.id);
+            let map_pos = if animate && !is_dragged && !pl.fullscreen {
+                let sp = self.window_springs.entry(pl.id).or_insert_with(|| {
+                    // Subtle upward spring entrance on brand-new windows.
+                    Spring2d::new(vec2(target_pos.x, target_pos.y + 18.0))
+                });
+                (sp.x.value.round() as i32, sp.y.value.round() as i32)
+            } else {
+                self.window_springs.insert(pl.id, Spring2d::new(target_pos));
+                (pl.rect.x, pl.rect.y)
+            };
+            self.space.map_element(win.clone(), map_pos, false);
+            if pl.floating || pl.fullscreen {
+                self.space.raise_element(&win, false);
+            }
+
+            if let Some(toplevel) = win.toplevel() {
+                if pl.focused {
+                    focused_surface = Some(toplevel.wl_surface().clone());
+                }
+                let key = (pl.rect, pl.floating, pl.focused, pl.fullscreen);
+                if self.last_configured.get(&pl.id) != Some(&key) {
+                    self.last_configured.insert(pl.id, key);
+                    toplevel.with_pending_state(|st| {
+                        st.size = Some((pl.rect.w, pl.rect.h).into());
+                        if pl.focused {
+                            st.states.set(xdg_toplevel::State::Activated);
+                        } else {
+                            st.states.unset(xdg_toplevel::State::Activated);
+                        }
+                        if pl.fullscreen {
+                            st.states.set(xdg_toplevel::State::Fullscreen);
+                        } else {
+                            st.states.unset(xdg_toplevel::State::Fullscreen);
+                        }
+                        if !pl.floating && !pl.fullscreen {
+                            st.states.set(xdg_toplevel::State::TiledLeft);
+                            st.states.set(xdg_toplevel::State::TiledRight);
+                            st.states.set(xdg_toplevel::State::TiledTop);
+                            st.states.set(xdg_toplevel::State::TiledBottom);
+                        } else {
+                            st.states.unset(xdg_toplevel::State::TiledLeft);
+                            st.states.unset(xdg_toplevel::State::TiledRight);
+                            st.states.unset(xdg_toplevel::State::TiledTop);
+                            st.states.unset(xdg_toplevel::State::TiledBottom);
+                        }
+                    });
+                    toplevel.send_configure();
+                }
+            }
+        }
+
+        // 3. Sync Wayland keyboard focus to the layout's focused window.
+        if let Some(kb) = self.seat.get_keyboard() {
+            if kb.current_focus() != focused_surface {
+                let serial = SERIAL_COUNTER.next_serial();
+                kb.set_focus(self, focused_surface, serial);
+            }
+        }
+
+        self.cached_placements = placements;
+        self.refresh_focused_title();
+        self.needs_redraw = true;
+    }
+
+    fn refresh_focused_title(&mut self) {
+        self.focused_title_cache.clear();
+        let Some(id) = self.layout.focused_window() else { return };
+        let Some(win) = self.windows.get(&id) else { return };
+        let Some(toplevel) = win.toplevel() else { return };
+        with_states(toplevel.wl_surface(), |states| {
+            if let Some(d) = states.data_map.get::<XdgToplevelSurfaceData>() {
+                let guard = d.lock().unwrap();
+                if let Some(s) = guard.title.as_deref().or(guard.app_id.as_deref()) {
+                    self.focused_title_cache.push_str(s);
+                }
+            }
+        });
+    }
+
+    pub fn switch_workspace(&mut self, ws: u8) {
+        if self.layout.switch_workspace(ws) {
+            self.shell.set_active_workspace(ws);
+            self.sync_layout();
+            info!("Switched to workspace {ws}");
+        }
+    }
+
+    pub fn move_focused_to_workspace(&mut self, ws: u8) {
+        if let Some(id) = self.layout.focused_window() {
+            if self.layout.move_window_to_workspace(id, ws) {
+                self.sync_layout();
+                info!("Moved window {:?} -> workspace {ws}", id);
+            }
+        }
+    }
+
+    pub fn focus_direction(&mut self, dir: Direction) {
+        if self.layout.focus_direction(dir).is_some() {
+            self.sync_layout();
+        }
+    }
+
+    pub fn swap_direction(&mut self, dir: Direction) {
+        if self.layout.swap_direction(dir) {
+            self.sync_layout();
+        }
+    }
+
+    pub fn resize_focused(&mut self, delta: f32) {
+        if self.layout.resize_focused(delta) {
+            self.sync_layout();
+        }
+    }
+
+    pub fn toggle_floating_focused(&mut self) {
+        if let Some(id) = self.layout.focused_window() {
+            if self.layout.toggle_floating(id) {
+                self.sync_layout();
+            }
+        }
+    }
+
+    pub fn toggle_fullscreen_focused(&mut self) {
+        if let Some(id) = self.layout.focused_window() {
+            if self.layout.toggle_fullscreen(id) {
+                self.sync_layout();
+                info!(
+                    "Window {:?} fullscreen -> {}",
+                    id,
+                    self.layout.is_fullscreen(id)
+                );
+            }
+        }
+    }
+
+    pub fn toggle_scratchpad(&mut self) {
+        if self.layout.toggle_scratchpad() {
+            self.sync_layout();
+            info!("Toggled scratchpad ({} windows)", self.layout.scratchpad_count());
+        }
+    }
+
+    pub fn toggle_window_in_scratchpad(&mut self) {
+        if let Some(id) = self.layout.focused_window() {
+            if self.layout.toggle_window_in_scratchpad(id) {
+                self.sync_layout();
+                info!("Moved window {:?} <-> scratchpad", id);
+            }
+        }
+    }
+
+    /// Applies updated `vitra.toml` settings live without restarting the compositor!
+    pub fn apply_config(&mut self, cfg: VitraConfig) {
+        self.layout.set_config(cfg.layout.to_layout_config());
+        self.config = cfg;
+        self.sync_layout();
+    }
+
+    /// Advances analytic spring-animated window positions. Returns `true` while any window is moving.
+    pub fn tick_window_springs(&mut self, dt: f32) -> bool {
+        if !self.config.layout.animate_windows {
+            return false;
+        }
+        let mut moving = false;
+        let tune = Tuning::new(0.24, 0.88);
+        for pl in &self.cached_placements {
+            if pl.fullscreen || self.window_drag.as_ref().is_some_and(|d| d.id == pl.id) {
+                continue;
+            }
+            let Some(win) = self.windows.get(&pl.id).cloned() else { continue };
+            let target = vec2(pl.rect.x as f32, pl.rect.y as f32);
+            let sp = self
+                .window_springs
+                .entry(pl.id)
+                .or_insert_with(|| Spring2d::new(target));
+            let m = sp.x.step(target.x, tune, dt) | sp.y.step(target.y, tune, dt);
+            if m {
+                self.space
+                    .map_element(win, (sp.x.value.round() as i32, sp.y.value.round() as i32), false);
+                moving = true;
+            }
+        }
+        if moving {
+            self.needs_redraw = true;
+        }
+        moving
+    }
+
+    /// Evaluates `[[window_rule]]` entries for `id` once its `app_id` or `title` is available.
+    fn maybe_apply_window_rules(&mut self, id: WindowId) {
+        if self.rules_applied.contains(&id) {
+            return;
+        }
+        let Some(win) = self.windows.get(&id) else { return };
+        let Some(tl) = win.toplevel() else { return };
+        let surf_id = tl.wl_surface().id();
+        let (app_id, title) = with_states(tl.wl_surface(), |states| {
+            states
+                .data_map
+                .get::<XdgToplevelSurfaceData>()
+                .map(|d| {
+                    let g = d.lock().unwrap();
+                    (
+                        g.app_id.clone().unwrap_or_default(),
+                        g.title.clone().unwrap_or_default(),
+                    )
+                })
+                .unwrap_or_default()
+        });
+        if app_id.is_empty() && title.is_empty() {
+            return;
+        }
+        self.rules_applied.insert(id);
+
+        let matched = self.config.match_rules(&app_id, &title);
+        let mut changed = false;
+        if let Some(ws) = matched.workspace {
+            if self.layout.move_window_to_workspace(id, ws) {
+                changed = true;
+            }
+        }
+        if matched.floating == Some(true) && !self.layout.is_floating(id) {
+            if self.layout.toggle_floating(id) {
+                changed = true;
+            }
+        }
+        if let Some(fs) = matched.fullscreen {
+            if self.layout.set_fullscreen(id, fs) {
+                changed = true;
+            }
+        }
+        if let Some(blur) = matched.glass_blur {
+            if blur && self.config.glass.app_blur {
+                if self.blurred_surfaces.insert(surf_id) {
+                    info!("Window Rule: enabled native Liquid Glass blur for `{app_id}`");
+                    self.needs_redraw = true;
+                }
+            } else if !blur {
+                self.blurred_surfaces.remove(&surf_id);
+            }
+        }
+        if changed {
+            self.sync_layout();
+        }
+    }
+
+    /// Serializes all tracked windows into JSON for `vitrac windows`.
+    pub fn windows_json(&self) -> serde_json::Value {
+        let active_focused = self.layout.focused_window();
+        let mut list = Vec::with_capacity(self.windows.len());
+        for (&id, win) in &self.windows {
+            let (app_id, title, blurred) = win
+                .toplevel()
+                .map(|tl| {
+                    let b = self.blurred_surfaces.contains(&tl.wl_surface().id());
+                    let (a, t) = with_states(tl.wl_surface(), |states| {
+                        states
+                            .data_map
+                            .get::<XdgToplevelSurfaceData>()
+                            .map(|d| {
+                                let g = d.lock().unwrap();
+                                (
+                                    g.app_id.clone().unwrap_or_default(),
+                                    g.title.clone().unwrap_or_default(),
+                                )
+                            })
+                            .unwrap_or_default()
+                    });
+                    (a, t, b)
+                })
+                .unwrap_or_default();
+            let rect = self
+                .cached_placements
+                .iter()
+                .find(|p| p.id == id)
+                .map(|p| [p.rect.x, p.rect.y, p.rect.w, p.rect.h]);
+            list.push(serde_json::json!({
+                "id": id.0,
+                "workspace": self.layout.workspace_of(id),
+                "app_id": app_id,
+                "title": title,
+                "rect": rect,
+                "floating": self.layout.is_floating(id),
+                "fullscreen": self.layout.is_fullscreen(id),
+                "focused": active_focused == Some(id),
+                "glass_blur": blurred,
+            }));
+        }
+        serde_json::Value::Array(list)
+    }
+
+    /// Executes `general.exec_once` commands from `vitra.toml` once at startup.
+    pub fn exec_startup_commands(&self) {
+        for cmd in &self.config.general.exec_once {
+            if !cmd.trim().is_empty() {
+                self.launch_app(cmd, false);
+            }
+        }
+    }
+
+    pub fn find_window_id(&self, win: &Window) -> Option<WindowId> {
+        self.windows.iter().find_map(|(&id, w)| (w == win).then_some(id))
+    }
+
+    pub fn find_window_id_by_surface(&self, surface: &WlSurface) -> Option<WindowId> {
+        self.windows.iter().find_map(|(&id, w)| {
+            w.toplevel()
+                .is_some_and(|t| t.wl_surface() == surface)
+                .then_some(id)
+        })
+    }
+
+    pub fn focused_is_floating(&self) -> bool {
+        self.layout
+            .focused_window()
+            .is_some_and(|id| self.layout.is_floating(id))
+    }
+
+    pub fn surface_under(
+        &self,
+        pos: Point<f64, Logical>,
+    ) -> Option<(WlSurface, Point<f64, Logical>)> {
+        self.space.element_under(pos).and_then(|(window, location)| {
+            window
+                .surface_under(pos - location.to_f64(), smithay::desktop::WindowSurfaceType::ALL)
+                .map(|(s, surface_loc)| (s, (location + surface_loc).to_f64()))
+        })
+    }
+
+    pub fn focus_window_under(&mut self, pos: Point<f64, Logical>) {
+        if let Some((window, _)) = self.space.element_under(pos).map(|(w, l)| (w.clone(), l)) {
+            if let Some(id) = self.find_window_id(&window) {
+                self.layout.set_focus(Some(id));
+                self.sync_layout();
+            }
+        }
+    }
+
+    pub fn close_focused_window(&mut self) {
+        let Some(id) = self.layout.focused_window() else { return };
+        if let Some(window) = self.windows.get(&id) {
+            if let Some(toplevel) = window.toplevel() {
+                toplevel.send_close();
+            }
+        }
+    }
+
+    /// Ensures a newly created popup stays within the active output's logical bounds.
+    fn unconstrain_popup(&self, popup: &PopupSurface) {
+        let Ok(root) = find_popup_root_surface(&PopupKind::Xdg(popup.clone())) else {
+            return;
+        };
+        let Some(window) = self
+            .space
+            .elements()
+            .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == &root))
+        else {
+            return;
+        };
+        let Some(output_geo) = self.space.output_geometry(&self.output) else { return };
+        let Some(window_geo) = self.space.element_geometry(window) else { return };
+
+        let mut target: Rectangle<i32, Logical> = output_geo;
+        target.loc -= get_popup_toplevel_coords(&PopupKind::Xdg(popup.clone()));
+        target.loc -= window_geo.loc;
+
+        popup.with_pending_state(|state| {
+            state.geometry = state.positioner.get_unconstrained_geometry(target);
+        });
+    }
+
+    /// Activates any pending pointer constraint (lock / confine) on the focused pointer surface.
+    pub fn maybe_activate_pointer_constraint(&self, surface: &WlSurface) {
+        let Some(pointer) = self.seat.get_pointer() else { return };
+        with_pointer_constraint(surface, &pointer, |constraint| {
+            if let Some(constraint) = constraint {
+                if !constraint.is_active() {
+                    constraint.activate();
+                }
+            }
+        });
+    }
+
+    /// Returns `true` if the current pointer surface has an active locked pointer constraint.
+    pub fn has_locked_pointer(&self) -> bool {
+        let Some(pointer) = self.seat.get_pointer() else { return false };
+        let Some(focus) = pointer.current_focus() else { return false };
+        let mut locked = false;
+        with_pointer_constraint(&focus, &pointer, |constraint| {
+            if let Some(c) = constraint {
+                if c.is_active()
+                    && matches!(
+                        &*c,
+                        smithay::wayland::pointer_constraints::PointerConstraint::Locked(_)
+                    )
+                {
+                    locked = true;
+                }
+            }
+        });
+        locked
+    }
+
+    /// Populates `out` with native Liquid Glass backdrop panels for every visible
+    /// Wayland window that requested blur via `org_kde_kwin_blur_manager` (e.g. `foot`, `kitty`).
+    pub fn collect_blurred_window_glass(&self, out: &mut Vec<vitra_glass::Glass>) {
+        out.clear();
+        if !self.config.glass.app_blur || self.blurred_surfaces.is_empty() {
+            return;
+        }
+        let radius = self.config.glass.app_blur_radius.clamp(0.0, 32.0);
+        for pl in &self.cached_placements {
+            let Some(win) = self.windows.get(&pl.id) else { continue };
+            let Some(tl) = win.toplevel() else { continue };
+            if self.blurred_surfaces.contains(&tl.wl_surface().id()) {
+                let (x, y) = self
+                    .window_springs
+                    .get(&pl.id)
+                    .map(|sp| (sp.x.value, sp.y.value))
+                    .unwrap_or((pl.rect.x as f32, pl.rect.y as f32));
+                let r = vitra_glass::Rect::from_min_size(
+                    vitra_glass::vec2(x, y),
+                    vitra_glass::vec2(pl.rect.w as f32, pl.rect.h as f32),
+                );
+                let corner = if pl.fullscreen {
+                    vitra_glass::Corner::Radius(0.0)
+                } else {
+                    vitra_glass::Corner::Radius(radius)
+                };
+                out.push(
+                    vitra_glass::Glass::new(r, corner, vitra_glass::Material::REGULAR)
+                        .id(10_000 + pl.id.0),
+                );
+            }
+        }
+    }
+
+    pub fn spawn_terminal(&self) {
+        let configured = self.config.general.terminal.as_str();
+        let candidates = [configured, "foot", "kitty"];
+        for bin in candidates {
+            if bin.is_empty() {
+                continue;
+            }
+            let mut cmd = Command::new(bin);
+            cmd.env("WAYLAND_DISPLAY", &self.socket_name)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            if let Some(ipc) = &self.ipc_socket_path {
+                cmd.env("VITRA_IPC_SOCK", ipc);
+            }
+            if let Some(d) = &self.xwayland_display {
+                cmd.env("DISPLAY", d);
+            } else {
+                cmd.env_remove("DISPLAY");
+            }
+            match cmd.spawn() {
+                Ok(_) => {
+                    info!("Spawned `{bin}` on WAYLAND_DISPLAY={}", self.socket_name);
+                    return;
+                }
+                Err(_) => continue,
+            }
+        }
+        warn!(
+            "Could not spawn terminal — launch any Wayland app with WAYLAND_DISPLAY={}",
+            self.socket_name
+        );
+    }
+
+    /// Launches a `.desktop` application directly inside Vitra's Wayland session.
+    pub fn launch_app(&self, exec: &str, terminal: bool) {
+        let mut cmd = if terminal {
+            let mut c = Command::new(&self.config.general.terminal);
+            c.args(["-e", "sh", "-c", exec]);
+            c
+        } else {
+            let mut c = Command::new("sh");
+            c.args(["-c", exec]);
+            c
+        };
+        cmd.env("WAYLAND_DISPLAY", &self.socket_name)
+            .env("GDK_BACKEND", "wayland")
+            .env("QT_QPA_PLATFORM", "wayland")
+            .env("MOZ_ENABLE_WAYLAND", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if let Some(ipc) = &self.ipc_socket_path {
+            cmd.env("VITRA_IPC_SOCK", ipc);
+        }
+        if let Some(d) = &self.xwayland_display {
+            cmd.env("DISPLAY", d);
+        } else {
+            cmd.env_remove("DISPLAY");
+        }
+        match cmd.spawn() {
+            Ok(_) => info!("Launched `{exec}` on WAYLAND_DISPLAY={}", self.socket_name),
+            Err(err) => warn!("Failed to launch `{exec}`: {err}"),
+        }
+    }
+}
+
+impl CompositorHandler for VitraState {
+    fn compositor_state(&mut self) -> &mut CompositorState {
+        &mut self.compositor_state
+    }
+
+    fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
+        &client.get_data::<ClientState>().unwrap().compositor_state
+    }
+
+    fn commit(&mut self, surface: &WlSurface) {
+        smithay::backend::renderer::utils::on_commit_buffer_handler::<Self>(surface);
+        if !is_sync_subsurface(surface) {
+            let mut root = surface.clone();
+            while let Some(parent) = get_parent(&root) {
+                root = parent;
+            }
+            if let Some(window) = self
+                .space
+                .elements()
+                .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == &root))
+            {
+                window.on_commit();
+            }
+        }
+
+        // Update popup commits and initial popup configures.
+        self.popups.commit(surface);
+        if let Some(PopupKind::Xdg(ref popup)) = self.popups.find_popup(surface) {
+            let initial_configure_sent = with_states(surface, |states| {
+                states
+                    .data_map
+                    .get::<smithay::wayland::shell::xdg::XdgPopupSurfaceData>()
+                    .map(|d| d.lock().unwrap().initial_configure_sent)
+                    .unwrap_or(false)
+            });
+            if !initial_configure_sent {
+                let _ = popup.send_configure();
+            }
+        }
+
+        // Send initial toplevel configure if not sent yet, and refresh cached title if focused.
+        let matching = self
+            .windows
+            .iter()
+            .find_map(|(&id, w)| {
+                w.toplevel()
+                    .is_some_and(|t| t.wl_surface() == surface)
+                    .then(|| (id, w.clone()))
+            });
+        if let Some((id, window)) = matching {
+            if let Some(toplevel) = window.toplevel() {
+                let initial_configure_sent = with_states(surface, |states| {
+                    states
+                        .data_map
+                        .get::<XdgToplevelSurfaceData>()
+                        .map(|d| d.lock().unwrap().initial_configure_sent)
+                        .unwrap_or(false)
+                });
+                if !initial_configure_sent {
+                    toplevel.send_configure();
+                }
+            }
+            if self.layout.focused_window() == Some(id) {
+                self.refresh_focused_title();
+            }
+            self.maybe_apply_window_rules(id);
+        }
+
+        // Mark cursor dirty if this surface is currently used as a client pointer cursor.
+        if let CursorImageStatus::Surface(ref cur_surf) = self.cursor_status {
+            if cur_surf == surface {
+                self.cursor_dirty = true;
+            }
+        }
+
+        self.needs_redraw = true;
+    }
+}
+
+impl BufferHandler for VitraState {
+    fn buffer_destroyed(&mut self, _buffer: &wl_buffer::WlBuffer) {}
+}
+
+impl ShmHandler for VitraState {
+    fn shm_state(&self) -> &ShmState {
+        &self.shm_state
+    }
+}
+
+impl DmabufHandler for VitraState {
+    fn dmabuf_state(&mut self) -> &mut DmabufState {
+        &mut self.dmabuf_state
+    }
+
+    fn dmabuf_imported(
+        &mut self,
+        _global: &DmabufGlobal,
+        dmabuf: Dmabuf,
+        notifier: ImportNotifier,
+    ) {
+        let ok = self
+            .dmabuf_import_fn
+            .as_mut()
+            .map(|f| f(dmabuf))
+            .unwrap_or(true);
+        if ok {
+            let _ = notifier.successful::<Self>();
+        } else {
+            notifier.failed();
+        }
+    }
+}
+
+impl DrmSyncobjHandler for VitraState {
+    fn drm_syncobj_state(&mut self) -> Option<&mut DrmSyncobjState> {
+        self.drm_syncobj_state.as_mut()
+    }
+}
+
+impl XdgShellHandler for VitraState {
+    fn xdg_shell_state(&mut self) -> &mut XdgShellState {
+        &mut self.xdg_shell_state
+    }
+
+    fn new_toplevel(&mut self, surface: ToplevelSurface) {
+        let frac_scale = self.output.current_scale().fractional_scale();
+        with_states(surface.wl_surface(), |states| {
+            with_fractional_scale(states, |fs| {
+                fs.set_preferred_scale(frac_scale);
+            });
+        });
+
+        let id = WindowId(self.next_window_id);
+        self.next_window_id += 1;
+
+        let window = Window::new_wayland_window(surface);
+        self.windows.insert(id, window);
+        self.layout.insert_window(id);
+        self.sync_layout();
+    }
+
+    fn new_popup(&mut self, surface: PopupSurface, _positioner: PositionerState) {
+        self.unconstrain_popup(&surface);
+        let kind = PopupKind::Xdg(surface);
+        if let Err(err) = self.popups.track_popup(kind) {
+            warn!("Failed to track xdg_popup: {err:?}");
+        }
+        self.needs_redraw = true;
+    }
+
+    fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
+        self.blurred_surfaces.remove(&surface.wl_surface().id());
+        let found_id = self.find_window_id_by_surface(surface.wl_surface());
+        if let Some(id) = found_id {
+            if let Some(win) = self.windows.remove(&id) {
+                self.space.unmap_elem(&win);
+            }
+            self.window_springs.remove(&id);
+            self.rules_applied.remove(&id);
+            self.last_configured.remove(&id);
+            self.layout.remove_window(id);
+            if self.window_drag.as_ref().is_some_and(|d| d.id == id) {
+                self.window_drag = None;
+            }
+            self.sync_layout();
+        }
+    }
+
+    fn fullscreen_request(
+        &mut self,
+        surface: ToplevelSurface,
+        _output: Option<wl_output::WlOutput>,
+    ) {
+        if let Some(id) = self.find_window_id_by_surface(surface.wl_surface()) {
+            self.layout.set_fullscreen(id, true);
+            self.sync_layout();
+        } else {
+            surface.send_configure();
+        }
+    }
+
+    fn unfullscreen_request(&mut self, surface: ToplevelSurface) {
+        if let Some(id) = self.find_window_id_by_surface(surface.wl_surface()) {
+            self.layout.set_fullscreen(id, false);
+            self.sync_layout();
+        }
+    }
+
+    fn maximize_request(&mut self, surface: ToplevelSurface) {
+        // In a BSP tiler, tiled windows fill their assigned tile cleanly; acknowledge configure.
+        surface.send_configure();
+    }
+
+    fn unmaximize_request(&mut self, surface: ToplevelSurface) {
+        surface.send_configure();
+    }
+
+    fn grab(&mut self, surface: PopupSurface, seat: wl_seat::WlSeat, serial: Serial) {
+        let seat = Seat::from_resource(&seat).unwrap_or_else(|| self.seat.clone());
+        let kind = PopupKind::Xdg(surface);
+        let Ok(root) = find_popup_root_surface(&kind) else {
+            return;
+        };
+        if let Ok(mut grab) = self.popups.grab_popup(root, kind, &seat, serial) {
+            if let Some(keyboard) = seat.get_keyboard() {
+                if keyboard.is_grabbed()
+                    && !(keyboard.has_grab(serial)
+                        || keyboard.has_grab(grab.previous_serial().unwrap_or(serial)))
+                {
+                    grab.ungrab(PopupUngrabStrategy::All);
+                    return;
+                }
+                keyboard.set_grab(self, PopupKeyboardGrab::new(&grab), serial);
+            }
+            if let Some(pointer) = seat.get_pointer() {
+                if pointer.is_grabbed()
+                    && !(pointer.has_grab(serial)
+                        || pointer.has_grab(grab.previous_serial().unwrap_or(serial)))
+                {
+                    grab.ungrab(PopupUngrabStrategy::All);
+                    return;
+                }
+                pointer.set_grab(self, PopupPointerGrab::new(&grab), serial, smithay::input::pointer::Focus::Keep);
+            }
+        }
+    }
+
+    fn reposition_request(
+        &mut self,
+        surface: PopupSurface,
+        positioner: PositionerState,
+        token: u32,
+    ) {
+        surface.with_pending_state(|state| {
+            state.geometry = positioner.get_geometry();
+            state.positioner = positioner;
+        });
+        self.unconstrain_popup(&surface);
+        surface.send_repositioned(token);
+        self.needs_redraw = true;
+    }
+}
+
+impl XdgDecorationHandler for VitraState {
+    fn new_decoration(&mut self, toplevel: ToplevelSurface) {
+        toplevel.with_pending_state(|state| {
+            state.decoration_mode = Some(DecorationMode::ServerSide);
+        });
+        toplevel.send_configure();
+    }
+
+    fn request_mode(&mut self, toplevel: ToplevelSurface, _mode: DecorationMode) {
+        toplevel.with_pending_state(|state| {
+            state.decoration_mode = Some(DecorationMode::ServerSide);
+        });
+        toplevel.send_configure();
+    }
+
+    fn unset_mode(&mut self, toplevel: ToplevelSurface) {
+        toplevel.with_pending_state(|state| {
+            state.decoration_mode = Some(DecorationMode::ServerSide);
+        });
+        toplevel.send_configure();
+    }
+}
+
+impl SeatHandler for VitraState {
+    type KeyboardFocus = WlSurface;
+    type PointerFocus = WlSurface;
+    type TouchFocus = WlSurface;
+
+    fn seat_state(&mut self) -> &mut SeatState<Self> {
+        &mut self.seat_state
+    }
+
+    fn cursor_image(&mut self, _seat: &Seat<Self>, image: CursorImageStatus) {
+        self.cursor_status = image;
+        self.cursor_dirty = true;
+        self.needs_redraw = true;
+    }
+
+    fn focus_changed(&mut self, _seat: &Seat<Self>, _focused: Option<&Self::KeyboardFocus>) {}
+}
+
+impl SelectionHandler for VitraState {
+    type SelectionUserData = ();
+}
+
+impl DataDeviceHandler for VitraState {
+    fn data_device_state(&self) -> &DataDeviceState {
+        &self.data_device_state
+    }
+}
+
+impl PrimarySelectionHandler for VitraState {
+    fn primary_selection_state(&self) -> &PrimarySelectionState {
+        &self.primary_selection_state
+    }
+}
+
+impl XdgActivationHandler for VitraState {
+    fn activation_state(&mut self) -> &mut XdgActivationState {
+        &mut self.xdg_activation_state
+    }
+
+    fn request_activation(
+        &mut self,
+        _token: XdgActivationToken,
+        _token_data: XdgActivationTokenData,
+        surface: WlSurface,
+    ) {
+        if let Some(id) = self.find_window_id_by_surface(&surface) {
+            self.layout.set_focus(Some(id));
+            self.sync_layout();
+        }
+    }
+}
+
+impl FractionalScaleHandler for VitraState {
+    fn new_fractional_scale(&mut self, surface: WlSurface) {
+        let scale = self.output.current_scale().fractional_scale();
+        with_states(&surface, |states| {
+            with_fractional_scale(states, |fs| {
+                fs.set_preferred_scale(scale);
+            });
+        });
+    }
+}
+
+impl PointerConstraintsHandler for VitraState {
+    fn new_constraint(&mut self, surface: &WlSurface, pointer: &PointerHandle<Self>) {
+        if pointer.current_focus().as_ref() == Some(surface) {
+            with_pointer_constraint(surface, pointer, |constraint| {
+                if let Some(constraint) = constraint {
+                    constraint.activate();
+                }
+            });
+        }
+    }
+
+    fn cursor_position_hint(
+        &mut self,
+        _surface: &WlSurface,
+        _pointer: &PointerHandle<Self>,
+        location: Point<f64, Logical>,
+    ) {
+        self.pointer_location = location;
+        self.cursor_dirty = true;
+    }
+}
+
+impl GlobalDispatch<
+    wayland_protocols_plasma::blur::server::org_kde_kwin_blur_manager::OrgKdeKwinBlurManager,
+    (),
+> for VitraState
+{
+    fn bind(
+        _state: &mut Self,
+        _handle: &DisplayHandle,
+        _client: &Client,
+        resource: New<
+            wayland_protocols_plasma::blur::server::org_kde_kwin_blur_manager::OrgKdeKwinBlurManager,
+        >,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        data_init.init(resource, ());
+    }
+}
+
+impl Dispatch<
+    wayland_protocols_plasma::blur::server::org_kde_kwin_blur_manager::OrgKdeKwinBlurManager,
+    (),
+> for VitraState
+{
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        _resource: &wayland_protocols_plasma::blur::server::org_kde_kwin_blur_manager::OrgKdeKwinBlurManager,
+        request: wayland_protocols_plasma::blur::server::org_kde_kwin_blur_manager::Request,
+        _data: &(),
+        _dhandle: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        use wayland_protocols_plasma::blur::server::org_kde_kwin_blur_manager::Request;
+        match request {
+            Request::Create { id, surface } => {
+                let sid = surface.id();
+                info!("Glass Blur: surface {sid:?} requested native Liquid Glass backdrop");
+                data_init.init(id, sid.clone());
+                state.blurred_surfaces.insert(sid);
+                state.needs_redraw = true;
+            }
+            Request::Unset { surface } => {
+                if state.blurred_surfaces.remove(&surface.id()) {
+                    info!("Glass Blur: surface {:?} unset native backdrop", surface.id());
+                    state.needs_redraw = true;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wayland_protocols_plasma::blur::server::org_kde_kwin_blur::OrgKdeKwinBlur, ObjectId>
+    for VitraState
+{
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        _resource: &wayland_protocols_plasma::blur::server::org_kde_kwin_blur::OrgKdeKwinBlur,
+        request: wayland_protocols_plasma::blur::server::org_kde_kwin_blur::Request,
+        surface_id: &ObjectId,
+        _dhandle: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        use wayland_protocols_plasma::blur::server::org_kde_kwin_blur::Request;
+        match request {
+            Request::Commit => {
+                state.blurred_surfaces.insert(surface_id.clone());
+                state.needs_redraw = true;
+            }
+            Request::SetRegion { .. } => {}
+            Request::Release => {
+                state.blurred_surfaces.remove(surface_id);
+                state.needs_redraw = true;
+            }
+            _ => {}
+        }
+    }
+}
+
+impl smithay::wayland::tablet_manager::TabletSeatHandler for VitraState {}
+impl ClientDndGrabHandler for VitraState {}
+impl ServerDndGrabHandler for VitraState {}
+impl OutputHandler for VitraState {}
+
+delegate_compositor!(VitraState);
+delegate_shm!(VitraState);
+delegate_dmabuf!(VitraState);
+delegate_drm_syncobj!(VitraState);
+delegate_xdg_shell!(VitraState);
+delegate_xdg_decoration!(VitraState);
+delegate_seat!(VitraState);
+delegate_data_device!(VitraState);
+delegate_primary_selection!(VitraState);
+delegate_xdg_activation!(VitraState);
+delegate_viewporter!(VitraState);
+delegate_fractional_scale!(VitraState);
+delegate_cursor_shape!(VitraState);
+delegate_relative_pointer!(VitraState);
+delegate_pointer_constraints!(VitraState);
+delegate_output!(VitraState);

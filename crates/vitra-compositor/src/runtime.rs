@@ -1,0 +1,2217 @@
+//! Backend-agnostic Vitra runtime shared by BOTH nested `winit` and bare-metal `drm` TTY.
+//!
+//! Owns the Wayland display, `VitraState`, `WallpaperRenderer`, `GlassRenderer`,
+//! `UiRenderer`, `SystemBridge`, and `DbusHandle`, providing:
+//! - Unified `winit` + `libinput` input routing (incl. relative pointer & locked pointer constraints)
+//! - Zero-allocation two-pass optical Liquid Glass rendering inside a single `GlStateGuard`
+//! - `DrmCompositor` `RenderElement` adapters (Hardware DRM Cursor Plane, Damage Tracking,
+//!   and Zero-Copy Direct Scanout for fullscreen apps & games)
+//! - Optional `xwayland-satellite` launching
+
+use std::cell::{Cell, RefCell};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use smithay::{
+    backend::{
+        allocator::Fourcc,
+        input::{
+            AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, InputBackend, InputEvent,
+            KeyState, KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent, PointerMotionEvent,
+        },
+        renderer::{
+            Frame, Renderer,
+            element::{
+                Element, Id, Kind, RenderElement, UnderlyingStorage,
+                memory::{MemoryRenderBuffer, MemoryRenderBufferRenderElement},
+                surface::{WaylandSurfaceRenderElement, render_elements_from_surface_tree},
+            },
+            gles::{GlesError, GlesTarget},
+            glow::{GlowFrame, GlowRenderer},
+            sync::SyncPoint,
+            utils::{CommitCounter, DamageSet, OpaqueRegions},
+        },
+    },
+    desktop::space::SpaceRenderElements,
+    input::{
+        keyboard::{FilterResult, Keysym},
+        pointer::{
+            AxisFrame, ButtonEvent, CursorImageStatus, CursorImageSurfaceData, MotionEvent,
+            RelativeMotionEvent,
+        },
+    },
+    reexports::{
+        calloop::{
+            EventLoop, Interest, Mode as TriggerMode, PostAction,
+            channel::Event as ChannelEvent,
+            generic::Generic,
+        },
+        wayland_server::{Display, ListeningSocket},
+    },
+    render_elements,
+    utils::{
+        Buffer as BufferCoords, Logical, Physical, Point, Rectangle, SERIAL_COUNTER, Scale, Size,
+        Transform,
+    },
+    wayland::compositor::with_states,
+};
+use tracing::{error, info, warn};
+use vitra_glass::{
+    Color, Corner, GlStateGuard, Glass, GlassRenderer, Quality, Rect, UiCmd, UiRenderer, vec2,
+};
+use vitra_layout::Direction;
+use vitra_shell::{
+    BAR_ID_CENTER, BAR_ID_LEFT, BAR_ID_RIGHT, CONTROL_CENTER_GLASS_ID, CardPreset, DOCK_GLASS_ID,
+    LAUNCHER_GLASS_ID, MediaStatus, ShellAction, ShellSnapshot, SystemStatus,
+};
+
+use crate::audio::SystemBridge;
+use crate::config::{create_config_inotify_fd, drain_inotify_fd, load_config};
+use crate::dbus::{DbusEvent, DbusHandle, MediaCmd};
+use crate::ipc::{IpcRequest, IpcResponse, IpcServer, default_screenshot_path, handle_client_stream};
+use crate::screencopy::{PendingScreencopy, fulfill_captures};
+use crate::state::{ClientState, VitraState, WindowDrag};
+use crate::wallpaper::WallpaperRenderer;
+
+/// Converts Smithay physical damage rectangles into `[x, y, w, h]` scissor rects
+/// on the stack (handles up to 16 rects without heap allocation; falls back to bounding union).
+fn damage_to_scissor_rects(damage: &[Rectangle<i32, Physical>]) -> ([[i32; 4]; 16], usize) {
+    let mut buf = [[0i32; 4]; 16];
+    if damage.len() <= 16 {
+        let mut n = 0;
+        for r in damage {
+            if r.size.w > 0 && r.size.h > 0 {
+                buf[n] = [r.loc.x, r.loc.y, r.size.w, r.size.h];
+                n += 1;
+            }
+        }
+        (buf, n)
+    } else {
+        let mut x0 = i32::MAX;
+        let mut y0 = i32::MAX;
+        let mut x1 = i32::MIN;
+        let mut y1 = i32::MIN;
+        for r in damage {
+            if r.size.w > 0 && r.size.h > 0 {
+                x0 = x0.min(r.loc.x);
+                y0 = y0.min(r.loc.y);
+                x1 = x1.max(r.loc.x + r.size.w);
+                y1 = y1.max(r.loc.y + r.size.h);
+            }
+        }
+        if x1 > x0 && y1 > y0 {
+            buf[0] = [x0, y0, x1 - x0, y1 - y0];
+            (buf, 1)
+        } else {
+            (buf, 0)
+        }
+    }
+}
+
+/// Custom GLES wallpaper element for `DrmCompositor` (opaque bottom layer, baked once!).
+pub struct WallpaperElement<'a> {
+    id: Id,
+    commit: CommitCounter,
+    size: Size<i32, Physical>,
+    y_down_fbo: bool,
+    wallpaper: &'a RefCell<WallpaperRenderer>,
+}
+
+impl Element for WallpaperElement<'_> {
+    fn id(&self) -> &Id {
+        &self.id
+    }
+
+    fn current_commit(&self) -> CommitCounter {
+        self.commit
+    }
+
+    fn src(&self) -> Rectangle<f64, BufferCoords> {
+        Rectangle::from_size((self.size.w as f64, self.size.h as f64).into())
+    }
+
+    fn geometry(&self, _scale: Scale<f64>) -> Rectangle<i32, Physical> {
+        Rectangle::from_size(self.size)
+    }
+
+    fn opaque_regions(&self, _scale: Scale<f64>) -> OpaqueRegions<i32, Physical> {
+        OpaqueRegions::from_slice(&[Rectangle::from_size(self.size)])
+    }
+}
+
+impl RenderElement<GlowRenderer> for WallpaperElement<'_> {
+    fn draw(
+        &self,
+        frame: &mut GlowFrame<'_, '_>,
+        _src: Rectangle<f64, BufferCoords>,
+        _dst: Rectangle<i32, Physical>,
+        damage: &[Rectangle<i32, Physical>],
+        _opaque_regions: &[Rectangle<i32, Physical>],
+    ) -> Result<(), GlesError> {
+        let (rects, count) = damage_to_scissor_rects(damage);
+        if count == 0 {
+            return Ok(());
+        }
+        frame.with_context(|gl| {
+            let guard = GlStateGuard::capture(Arc::clone(gl));
+            let draw_fbo = guard.draw_fbo();
+            self.wallpaper.borrow_mut().draw_unchecked(
+                self.size.w,
+                self.size.h,
+                self.y_down_fbo,
+                draw_fbo,
+                Some(&rects[..count]),
+            );
+        })
+    }
+
+    fn underlying_storage(&self, _renderer: &mut GlowRenderer) -> Option<UnderlyingStorage<'_>> {
+        None
+    }
+}
+
+/// Custom GLES two-pass Liquid Glass + single-draw-call GPU UI overlay element for `DrmCompositor`.
+pub struct GlassOverlayElement<'a> {
+    id: Id,
+    commit: CommitCounter,
+    size: Size<i32, Physical>,
+    scale: f32,
+    elapsed: f32,
+    y_down_fbo: bool,
+    shell_changed: bool,
+    base_glass: &'a [Glass],
+    base_ui: &'a [UiCmd],
+    lens_glass: &'a [Glass],
+    glass: &'a RefCell<GlassRenderer>,
+    ui: &'a RefCell<UiRenderer>,
+    perf_out: &'a Cell<(u64, u32, u32, u32)>,
+    pending_screencopies: &'a RefCell<Vec<PendingScreencopy>>,
+    pending_screenshots: &'a RefCell<Vec<PathBuf>>,
+}
+
+impl GlassOverlayElement<'_> {
+    /// Returns `true` if any damage rect intersects any glass panel (with refraction halo)
+    /// or any UI draw command (focus rings, labels, widgets).
+    fn damage_touches_shell(&self, damage: &[Rectangle<i32, Physical>]) -> bool {
+        if self.shell_changed {
+            return true;
+        }
+        let ppp = self.scale;
+        let pad = (48.0 * ppp).ceil() as i32;
+        for dmg in damage {
+            let dx0 = dmg.loc.x;
+            let dy0 = dmg.loc.y;
+            let dx1 = dx0 + dmg.size.w;
+            let dy1 = dy0 + dmg.size.h;
+
+            for g in self.base_glass.iter().chain(self.lens_glass.iter()) {
+                let b = g.bounds();
+                let gx0 = (b.min.x * ppp).floor() as i32 - pad;
+                let gy0 = (b.min.y * ppp).floor() as i32 - pad;
+                let gx1 = (b.max.x * ppp).ceil() as i32 + pad;
+                let gy1 = (b.max.y * ppp).ceil() as i32 + pad;
+                if dx0 < gx1 && dx1 > gx0 && dy0 < gy1 && dy1 > gy0 {
+                    return true;
+                }
+            }
+            for cmd in self.base_ui {
+                let (ux0, uy0, ux1, uy1) = match cmd {
+                    UiCmd::Rect { rect, stroke, .. } => {
+                        let s = (*stroke * ppp).ceil() as i32 + 2;
+                        (
+                            (rect.min.x * ppp).floor() as i32 - s,
+                            (rect.min.y * ppp).floor() as i32 - s,
+                            (rect.max.x * ppp).ceil() as i32 + s,
+                            (rect.max.y * ppp).ceil() as i32 + s,
+                        )
+                    }
+                    UiCmd::Arc { rect, stroke, .. } => {
+                        let s = (*stroke * ppp).ceil() as i32 + 2;
+                        (
+                            (rect.min.x * ppp).floor() as i32 - s,
+                            (rect.min.y * ppp).floor() as i32 - s,
+                            (rect.max.x * ppp).ceil() as i32 + s,
+                            (rect.max.y * ppp).ceil() as i32 + s,
+                        )
+                    }
+                    UiCmd::Line { a, b, stroke, .. } => {
+                        let s = (*stroke * ppp).ceil() as i32 + 2;
+                        (
+                            (a.x.min(b.x) * ppp).floor() as i32 - s,
+                            (a.y.min(b.y) * ppp).floor() as i32 - s,
+                            (a.x.max(b.x) * ppp).ceil() as i32 + s,
+                            (a.y.max(b.y) * ppp).ceil() as i32 + s,
+                        )
+                    }
+                    UiCmd::Text { pos, size, .. } => {
+                        let h = (*size * ppp).ceil() as i32 + 4;
+                        let w = h * 16;
+                        (
+                            (pos.x * ppp).floor() as i32 - w,
+                            (pos.y * ppp).floor() as i32 - h,
+                            (pos.x * ppp).ceil() as i32 + w,
+                            (pos.y * ppp).ceil() as i32 + h,
+                        )
+                    }
+                };
+                if dx0 < ux1 && dx1 > ux0 && dy0 < uy1 && dy1 > uy0 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+impl Element for GlassOverlayElement<'_> {
+    fn id(&self) -> &Id {
+        &self.id
+    }
+
+    fn current_commit(&self) -> CommitCounter {
+        self.commit
+    }
+
+    fn src(&self) -> Rectangle<f64, BufferCoords> {
+        Rectangle::from_size((self.size.w as f64, self.size.h as f64).into())
+    }
+
+    fn geometry(&self, _scale: Scale<f64>) -> Rectangle<i32, Physical> {
+        Rectangle::from_size(self.size)
+    }
+
+    fn damage_since(
+        &self,
+        scale: Scale<f64>,
+        commit: Option<CommitCounter>,
+    ) -> DamageSet<i32, Physical> {
+        if commit != Some(self.commit) {
+            DamageSet::from_slice(&[Rectangle::from_size(self.geometry(scale).size)])
+        } else {
+            DamageSet::default()
+        }
+    }
+}
+
+impl RenderElement<GlowRenderer> for GlassOverlayElement<'_> {
+    fn draw(
+        &self,
+        frame: &mut GlowFrame<'_, '_>,
+        _src: Rectangle<f64, BufferCoords>,
+        _dst: Rectangle<i32, Physical>,
+        damage: &[Rectangle<i32, Physical>],
+        _opaque_regions: &[Rectangle<i32, Physical>],
+    ) -> Result<(), GlesError> {
+        let has_capture = !self.pending_screencopies.borrow().is_empty()
+            || !self.pending_screenshots.borrow().is_empty();
+        let (rects, count) = damage_to_scissor_rects(damage);
+        let draw_shell = count > 0 && self.damage_touches_shell(damage);
+        if !draw_shell && !has_capture {
+            return Ok(());
+        }
+        let dmg_slice = Some(&rects[..count]);
+
+        let mut total_captured_px = 0u64;
+        let mut total_regions = 0u32;
+        let mut total_panels = 0u32;
+        let mut glass_passes = 0u32;
+
+        frame.with_context(|gl| {
+            let guard = GlStateGuard::capture(Arc::clone(gl));
+            let draw_fbo = guard.draw_fbo();
+            let read_fbo = guard.read_fbo();
+
+            if draw_shell {
+                let mut glass = self.glass.borrow_mut();
+                let mut ui = self.ui.borrow_mut();
+
+                glass.begin_frame();
+                if !self.base_glass.is_empty() {
+                    if let Err(err) = glass.render_over_framebuffer_damaged_unchecked(
+                        self.size.w,
+                        self.size.h,
+                        self.scale,
+                        self.elapsed,
+                        self.y_down_fbo,
+                        draw_fbo,
+                        read_fbo,
+                        self.base_glass,
+                        dmg_slice,
+                    ) {
+                        error!("vitra-glass pass 1 error: {err}");
+                    } else {
+                        total_captured_px += glass.frame_stats.captured_px;
+                        total_regions += glass.frame_stats.capture_regions;
+                        total_panels += glass.frame_stats.glass_count;
+                        glass_passes += 1;
+                    }
+                }
+
+                if !self.base_ui.is_empty() {
+                    ui.render_damaged_unchecked(
+                        self.size.w,
+                        self.size.h,
+                        self.scale,
+                        self.y_down_fbo,
+                        self.base_ui,
+                        dmg_slice,
+                    );
+                }
+
+                if !self.lens_glass.is_empty() {
+                    if let Err(err) = glass.render_over_framebuffer_damaged_unchecked(
+                        self.size.w,
+                        self.size.h,
+                        self.scale,
+                        self.elapsed,
+                        self.y_down_fbo,
+                        draw_fbo,
+                        read_fbo,
+                        self.lens_glass,
+                        dmg_slice,
+                    ) {
+                        error!("vitra-glass pass 2 (lenses) error: {err}");
+                    } else {
+                        total_captured_px += glass.frame_stats.captured_px;
+                        total_regions += glass.frame_stats.capture_regions;
+                        total_panels += glass.frame_stats.glass_count;
+                        glass_passes += 1;
+                    }
+                }
+            }
+
+            if has_capture {
+                unsafe {
+                    fulfill_captures(
+                        gl,
+                        self.size.w,
+                        self.size.h,
+                        self.y_down_fbo,
+                        &mut self.pending_screencopies.borrow_mut(),
+                        &mut self.pending_screenshots.borrow_mut(),
+                    );
+                }
+            }
+        })?;
+
+        if draw_shell {
+            self.perf_out
+                .set((total_captured_px, total_regions, total_panels, glass_passes));
+        }
+        Ok(())
+    }
+
+    fn underlying_storage(&self, _renderer: &mut GlowRenderer) -> Option<UnderlyingStorage<'_>> {
+        None
+    }
+}
+
+/// Custom GLES Liquid Glass backdrop rendered BEHIND translucent Wayland apps
+/// that requested native glass via `org_kde_kwin_blur_manager` (e.g., `foot`, `kitty`).
+///
+/// Captures from `WallpaperRenderer::clean_backdrop_fbo` (never stale terminal text!)
+/// and scissors compositing strictly to `damage` so partial-damage frames are 100% smear-free!
+pub struct AppGlassElement<'a> {
+    id: Id,
+    commit: CommitCounter,
+    size: Size<i32, Physical>,
+    scale: f32,
+    elapsed: f32,
+    y_down_fbo: bool,
+    panels: &'a [Glass],
+    wallpaper: &'a RefCell<WallpaperRenderer>,
+    glass: &'a RefCell<GlassRenderer>,
+}
+
+impl Element for AppGlassElement<'_> {
+    fn id(&self) -> &Id {
+        &self.id
+    }
+
+    fn current_commit(&self) -> CommitCounter {
+        self.commit
+    }
+
+    fn src(&self) -> Rectangle<f64, BufferCoords> {
+        Rectangle::from_size((self.size.w as f64, self.size.h as f64).into())
+    }
+
+    fn geometry(&self, _scale: Scale<f64>) -> Rectangle<i32, Physical> {
+        Rectangle::from_size(self.size)
+    }
+}
+
+impl RenderElement<GlowRenderer> for AppGlassElement<'_> {
+    fn draw(
+        &self,
+        frame: &mut GlowFrame<'_, '_>,
+        _src: Rectangle<f64, BufferCoords>,
+        _dst: Rectangle<i32, Physical>,
+        damage: &[Rectangle<i32, Physical>],
+        _opaque_regions: &[Rectangle<i32, Physical>],
+    ) -> Result<(), GlesError> {
+        let (rects, count) = damage_to_scissor_rects(damage);
+        if count == 0 || self.panels.is_empty() {
+            return Ok(());
+        }
+        frame.with_context(|gl| {
+            let guard = GlStateGuard::capture(Arc::clone(gl));
+            let draw_fbo = guard.draw_fbo();
+            let read_fbo = guard.read_fbo();
+            let clean_src = self
+                .wallpaper
+                .borrow_mut()
+                .clean_backdrop_fbo(self.size.w, self.size.h, draw_fbo);
+            let (capture_fbo, capture_y_down) = match clean_src {
+                Some(fbo) => (Some(fbo), true),
+                None => (draw_fbo, self.y_down_fbo),
+            };
+            if let Err(err) = self.glass.borrow_mut().render_from_source_damaged_unchecked(
+                self.size.w,
+                self.size.h,
+                self.scale,
+                self.elapsed,
+                capture_y_down,
+                self.y_down_fbo,
+                capture_fbo,
+                draw_fbo,
+                read_fbo,
+                self.panels,
+                Some(&rects[..count]),
+            ) {
+                error!("vitra-glass app backdrop error: {err}");
+            }
+        })
+    }
+
+    fn underlying_storage(&self, _renderer: &mut GlowRenderer) -> Option<UnderlyingStorage<'_>> {
+        None
+    }
+}
+
+render_elements! {
+    pub VitraDrmElement<='a, GlowRenderer>;
+    CursorMem = MemoryRenderBufferRenderElement<GlowRenderer>,
+    CursorSurf = WaylandSurfaceRenderElement<GlowRenderer>,
+    GlassOverlay = GlassOverlayElement<'a>,
+    Window = SpaceRenderElements<GlowRenderer, WaylandSurfaceRenderElement<GlowRenderer>>,
+    AppGlass = AppGlassElement<'a>,
+    Wallpaper = WallpaperElement<'a>,
+}
+
+pub struct VitraRuntime {
+    pub display: Display<VitraState>,
+    pub state: VitraState,
+    pub wallpaper: RefCell<WallpaperRenderer>,
+    pub glass: RefCell<GlassRenderer>,
+    pub ui: RefCell<UiRenderer>,
+    pub sys: SystemBridge,
+    pub dbus: DbusHandle,
+    pub media: MediaStatus,
+    pub start_time: Instant,
+    pub last_tick: Instant,
+    pub last_perf_log: Instant,
+    pub output_scale: f64,
+    pub xwayland_child: Option<Child>,
+    pub ipc_server: Option<IpcServer>,
+
+    // DRM damage / hardware cursor / native app glass tracking + diagnostics.
+    pub wallpaper_id: Id,
+    pub wallpaper_commit: CommitCounter,
+    pub app_glass_id: Id,
+    pub app_glass_commit: CommitCounter,
+    pub app_glass_buf: Vec<Glass>,
+    pub glass_id: Id,
+    pub glass_commit: CommitCounter,
+    pub shell_dirty_for_drm: bool,
+    pub default_cursor_buf: MemoryRenderBuffer,
+    pub last_drm_perf: Cell<(u64, u32, u32, u32)>,
+    pub capture_screencopies: RefCell<Vec<PendingScreencopy>>,
+    pub capture_screenshots: RefCell<Vec<PathBuf>>,
+    pub drm_primary_frames: u32,
+    pub drm_cursor_only_frames: u32,
+    pub drm_direct_scanout_frames: u32,
+}
+
+impl Drop for VitraRuntime {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.xwayland_child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl VitraRuntime {
+    #[allow(clippy::too_many_arguments)]
+    pub fn init(
+        display: Display<VitraState>,
+        state: VitraState,
+        renderer: &mut GlowRenderer,
+        wallpaper_path: Option<&Path>,
+        sys: SystemBridge,
+        dbus: DbusHandle,
+        enable_xwayland: bool,
+    ) -> Result<Self, String> {
+        let (wallpaper, mut glass, ui) = renderer
+            .with_context(|gl| {
+                let wp = WallpaperRenderer::new(Arc::clone(gl), wallpaper_path)?;
+                let gls = GlassRenderer::new(Arc::clone(gl))?;
+                let ui_r = UiRenderer::new(Arc::clone(gl))?;
+                Ok::<_, String>((wp, gls, ui_r))
+            })
+            .map_err(|e| format!("GL init error: {e}"))??;
+
+        glass.quality = state.config.glass.parsed_quality();
+        glass.glass_frost = state.config.glass.frost.clamp(0.0, 1.0);
+
+        let mut rt = Self {
+            display,
+            state,
+            wallpaper: RefCell::new(wallpaper),
+            glass: RefCell::new(glass),
+            ui: RefCell::new(ui),
+            sys,
+            dbus,
+            media: MediaStatus::default(),
+            start_time: Instant::now(),
+            last_tick: Instant::now(),
+            last_perf_log: Instant::now(),
+            output_scale: 1.0,
+            xwayland_child: None,
+            ipc_server: None,
+            wallpaper_id: Id::new(),
+            wallpaper_commit: CommitCounter::default(),
+            app_glass_id: Id::new(),
+            app_glass_commit: CommitCounter::default(),
+            app_glass_buf: Vec::with_capacity(8),
+            glass_id: Id::new(),
+            glass_commit: CommitCounter::default(),
+            shell_dirty_for_drm: true,
+            default_cursor_buf: build_arrow_cursor_buffer(),
+            last_drm_perf: Cell::new((0, 0, 0, 0)),
+            capture_screencopies: RefCell::new(Vec::new()),
+            capture_screenshots: RefCell::new(Vec::new()),
+            drm_primary_frames: 0,
+            drm_cursor_only_frames: 0,
+            drm_direct_scanout_frames: 0,
+        };
+
+        if enable_xwayland || rt.state.config.general.xwayland {
+            rt.try_spawn_xwayland_satellite();
+        }
+        Ok(rt)
+    }
+
+    /// Registers the Wayland listening socket, Wayland client fd, `zbus` D-Bus channel,
+    /// Unix IPC socket (`vitrac`), and `inotify` config hot-reload watcher on `event_loop`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_common_sources<T: 'static>(
+        event_loop: &EventLoop<'_, T>,
+        socket: ListeningSocket,
+        display: &mut Display<VitraState>,
+        dbus_rx: smithay::reexports::calloop::channel::Channel<DbusEvent>,
+        socket_name: &str,
+        config_path: &Path,
+        get_rt: fn(&mut T) -> &mut VitraRuntime,
+    ) -> Result<Option<IpcServer>, Box<dyn std::error::Error>> {
+        event_loop.handle().insert_source(
+            Generic::new(socket, Interest::READ, TriggerMode::Level),
+            move |_, socket, data: &mut T| {
+                let rt = get_rt(data);
+                while let Ok(Some(stream)) = socket.accept() {
+                    if let Err(err) = rt
+                        .display
+                        .handle()
+                        .insert_client(stream, Arc::new(ClientState::default()))
+                    {
+                        warn!("Failed to insert Wayland client: {err}");
+                    }
+                }
+                Ok(PostAction::Continue)
+            },
+        )?;
+
+        let display_fd = display.backend().poll_fd().try_clone_to_owned()?;
+        event_loop.handle().insert_source(
+            Generic::new(display_fd, Interest::READ, TriggerMode::Level),
+            move |_, _, data: &mut T| {
+                let rt = get_rt(data);
+                if let Err(err) = rt.display.dispatch_clients(&mut rt.state) {
+                    error!("Wayland client dispatch error: {err}");
+                }
+                Ok(PostAction::Continue)
+            },
+        )?;
+
+        event_loop.handle().insert_source(dbus_rx, move |event, _, data: &mut T| {
+            let rt = get_rt(data);
+            if let ChannelEvent::Msg(msg) = event {
+                match msg {
+                    DbusEvent::Notify(n) => {
+                        info!("Notification [{}]: {}", n.app_name, n.summary);
+                        rt.state.shell.push_notification(n);
+                        rt.mark_shell_dirty();
+                    }
+                    DbusEvent::CloseNotification(id) => {
+                        if rt.state.shell.close_notification(id) {
+                            rt.mark_shell_dirty();
+                        }
+                    }
+                    DbusEvent::MediaChanged(media) => {
+                        if rt.media != media {
+                            rt.media = media;
+                            rt.mark_shell_dirty();
+                        }
+                    }
+                }
+            }
+        })?;
+
+        // Unix Domain Socket IPC (`vitrac`).
+        let ipc_server = match IpcServer::bind(socket_name) {
+            Ok((listener, server)) => {
+                event_loop.handle().insert_source(
+                    Generic::new(listener, Interest::READ, TriggerMode::Level),
+                    move |_, listener, data: &mut T| {
+                        let rt = get_rt(data);
+                        while let Ok((stream, _)) = listener.accept() {
+                            handle_client_stream(stream, |req| rt.handle_ipc(req));
+                        }
+                        Ok(PostAction::Continue)
+                    },
+                )?;
+                Some(server)
+            }
+            Err(err) => {
+                warn!("IPC disabled: {err}");
+                None
+            }
+        };
+
+        // Zero-CPU Linux `inotify` watcher for instant `vitra.toml` hot-reload!
+        if let Some(inotify_fd) = create_config_inotify_fd(config_path) {
+            event_loop.handle().insert_source(
+                Generic::new(inotify_fd, Interest::READ, TriggerMode::Level),
+                move |_, fd, data: &mut T| {
+                    use std::os::fd::AsFd;
+                    if drain_inotify_fd(fd.as_fd()) {
+                        let rt = get_rt(data);
+                        rt.reload_config();
+                    }
+                    Ok(PostAction::Continue)
+                },
+            )?;
+            info!("Config: watching {} for live hot-reload (inotify)", config_path.display());
+        }
+
+        Ok(ipc_server)
+    }
+
+    /// Hot-reloads `~/.config/vitra/vitra.toml` live (layout gaps, glass quality/frost, wallpaper).
+    pub fn reload_config(&mut self) {
+        let cfg = load_config(&self.state.config_path);
+        let new_wp = cfg.resolved_wallpaper();
+        let old_wp = self.state.config.resolved_wallpaper();
+
+        {
+            let mut g = self.glass.borrow_mut();
+            g.quality = cfg.glass.parsed_quality();
+            g.glass_frost = cfg.glass.frost.clamp(0.0, 1.0);
+        }
+        self.state.apply_config(cfg);
+
+        if new_wp != old_wp {
+            if let Err(err) = self.wallpaper.borrow_mut().reload(new_wp.as_deref()) {
+                warn!("Wallpaper reload failed: {err}");
+            } else {
+                self.wallpaper_commit.increment();
+            }
+        }
+        self.mark_shell_dirty();
+        self.state.shell.push_notification(vitra_shell::IncomingNotification {
+            id: 0,
+            app_name: "Vitra".into(),
+            summary: "Config Hot-Reloaded".into(),
+            body: format!("{}", self.state.config_path.display()),
+            timeout_ms: 2600,
+        });
+    }
+
+    /// Handles one `vitrac` Unix-socket IPC command cleanly.
+    pub fn handle_ipc(&mut self, req: IpcRequest) -> IpcResponse {
+        match req {
+            IpcRequest::Status => {
+                let g = self.glass.borrow();
+                let ws: Vec<_> = self
+                    .state
+                    .layout
+                    .workspace_summaries()
+                    .iter()
+                    .map(|w| serde_json::json!({ "id": w.id, "windows": w.window_count, "active": w.active }))
+                    .collect();
+                IpcResponse::ok_data(serde_json::json!({
+                    "wayland_display": self.state.socket_name,
+                    "active_workspace": self.state.layout.active_workspace(),
+                    "fullscreen": self.state.has_fullscreen(),
+                    "scratchpad_count": self.state.layout.scratchpad_count(),
+                    "glass_quality": format!("{:?}", g.quality),
+                    "glass_frost": g.glass_frost,
+                    "gpu_ms": g.frame_stats.gpu_ms,
+                    "blurred_apps": self.state.blurred_surfaces.len(),
+                    "workspaces": ws,
+                }))
+            }
+            IpcRequest::Windows => IpcResponse::ok_data(self.state.windows_json()),
+            IpcRequest::Dispatch { action, arg } => match action.as_str() {
+                "workspace" => match arg.as_deref().and_then(|s| s.parse::<u8>().ok()) {
+                    Some(ws) if (1..=9).contains(&ws) => {
+                        self.state.switch_workspace(ws);
+                        self.mark_shell_dirty();
+                        IpcResponse::ok_msg(format!("switched to workspace {ws}"))
+                    }
+                    _ => IpcResponse::err("workspace must be 1..9"),
+                },
+                "move_to_workspace" => match arg.as_deref().and_then(|s| s.parse::<u8>().ok()) {
+                    Some(ws) if (1..=9).contains(&ws) => {
+                        self.state.move_focused_to_workspace(ws);
+                        self.mark_shell_dirty();
+                        IpcResponse::ok_msg(format!("moved focused window to workspace {ws}"))
+                    }
+                    _ => IpcResponse::err("workspace must be 1..9"),
+                },
+                "fullscreen" => {
+                    self.state.toggle_fullscreen_focused();
+                    self.mark_shell_dirty();
+                    IpcResponse::ok_msg("toggled fullscreen")
+                }
+                "floating" => {
+                    self.state.toggle_floating_focused();
+                    self.mark_shell_dirty();
+                    IpcResponse::ok_msg("toggled floating")
+                }
+                "scratchpad" => {
+                    self.state.toggle_scratchpad();
+                    self.mark_shell_dirty();
+                    IpcResponse::ok_msg("toggled scratchpad")
+                }
+                "send_scratchpad" => {
+                    self.state.toggle_window_in_scratchpad();
+                    self.mark_shell_dirty();
+                    IpcResponse::ok_msg("toggled window in scratchpad")
+                }
+                "close" => {
+                    self.state.close_focused_window();
+                    self.mark_shell_dirty();
+                    IpcResponse::ok_msg("sent close to focused window")
+                }
+                "launcher" => {
+                    self.state.shell.toggle_launcher();
+                    self.mark_shell_dirty();
+                    IpcResponse::ok_msg("toggled launcher")
+                }
+                "control_center" => {
+                    self.state.shell.toggle_control_center();
+                    self.mark_shell_dirty();
+                    IpcResponse::ok_msg("toggled control center")
+                }
+                "power" => {
+                    self.state.shell.toggle_power_dialog();
+                    self.mark_shell_dirty();
+                    IpcResponse::ok_msg("toggled power dialog")
+                }
+                "spawn" => match arg {
+                    Some(cmd) if !cmd.trim().is_empty() => {
+                        self.state.launch_app(&cmd, false);
+                        IpcResponse::ok_msg(format!("spawned `{cmd}`"))
+                    }
+                    _ => {
+                        self.state.spawn_terminal();
+                        IpcResponse::ok_msg("spawned terminal")
+                    }
+                },
+                "reload" => {
+                    self.reload_config();
+                    IpcResponse::ok_msg("reloaded vitra.toml")
+                }
+                "quit" => {
+                    self.state.running = false;
+                    IpcResponse::ok_msg("shutting down Vitra")
+                }
+                other => IpcResponse::err(format!("unknown dispatch action: {other}")),
+            },
+            IpcRequest::SetGlass { quality, frost } => {
+                {
+                    let mut g = self.glass.borrow_mut();
+                    if let Some(q) = quality {
+                        g.quality = match q.trim().to_ascii_lowercase().as_str() {
+                            "auto" => Quality::Auto,
+                            "full" => Quality::Full,
+                            "reduced" => Quality::Reduced,
+                            "low" => Quality::Low,
+                            other => return IpcResponse::err(format!("invalid quality: {other}")),
+                        };
+                    }
+                    if let Some(f) = frost {
+                        g.glass_frost = f.clamp(0.0, 1.0);
+                    }
+                }
+                self.mark_shell_dirty();
+                IpcResponse::ok_msg("updated glass parameters")
+            }
+            IpcRequest::SetWallpaper { path } => {
+                let p = path.map(PathBuf::from);
+                let res = self.wallpaper.borrow_mut().reload(p.as_deref());
+                match res {
+                    Ok(()) => {
+                        self.wallpaper_commit.increment();
+                        self.mark_shell_dirty();
+                        IpcResponse::ok_msg(match p {
+                            Some(pb) => format!("wallpaper set to {}", pb.display()),
+                            None => "wallpaper reset to procedural Tahoe".into(),
+                        })
+                    }
+                    Err(err) => IpcResponse::err(err),
+                }
+            }
+            IpcRequest::Notify { summary, body } => {
+                self.state.shell.push_notification(vitra_shell::IncomingNotification {
+                    id: 0,
+                    app_name: "vitrac".into(),
+                    summary,
+                    body,
+                    timeout_ms: 4500,
+                });
+                self.mark_shell_dirty();
+                IpcResponse::ok_msg("notification queued")
+            }
+            IpcRequest::Screenshot { path } => {
+                let out = path.map(PathBuf::from).unwrap_or_else(default_screenshot_path);
+                let msg = format!("capturing screenshot -> {}", out.display());
+                self.state.pending_screenshots.push(out);
+                self.mark_shell_dirty();
+                IpcResponse::ok_msg(msg)
+            }
+        }
+    }
+
+    #[inline]
+    pub fn mark_shell_dirty(&mut self) {
+        self.shell_dirty_for_drm = true;
+        self.glass_commit.increment();
+        self.state.needs_redraw = true;
+    }
+
+    pub fn try_spawn_xwayland_satellite(&mut self) {
+        let display_num = ":12";
+        match Command::new("xwayland-satellite")
+            .arg(display_num)
+            .env("WAYLAND_DISPLAY", &self.state.socket_name)
+            .spawn()
+        {
+            Ok(child) => {
+                info!("Spawned xwayland-satellite on DISPLAY={display_num} for X11/Steam apps");
+                self.state.xwayland_display = Some(display_num.to_string());
+                self.xwayland_child = Some(child);
+            }
+            Err(_) => {
+                info!("xwayland-satellite not installed (optional: `pacman -S xwayland-satellite` for X11/Steam)");
+            }
+        }
+    }
+
+    /// Computes optimal `calloop` sleep timeout for nested `winit` (0% idle CPU!).
+    pub fn idle_timeout(&self, animating: bool) -> Option<Duration> {
+        if animating {
+            Some(Duration::from_millis(8))
+        } else if self.state.needs_redraw {
+            Some(Duration::ZERO)
+        } else {
+            let mut next = duration_until_next_minute();
+            if let Some(exp) = self.state.shell.next_notification_expiry() {
+                next = next.min(exp.max(Duration::from_millis(16)));
+            }
+            Some(next)
+        }
+    }
+
+    /// Computes optimal VBlank-locked `calloop` sleep timeout for bare-metal DRM/KMS.
+    ///
+    /// When `vblank_pending` is true, sleeps cleanly until `DrmEvent::VBlank` (or input/Wayland)
+    /// wakes the event loop — eliminating redundant 125 Hz timer wakeups and locking
+    /// animations to the exact monitor refresh rate (60 / 120 / 144 / 240 Hz)!
+    pub fn idle_timeout_drm(&self, animating: bool, vblank_pending: bool) -> Option<Duration> {
+        if vblank_pending {
+            None
+        } else if animating || self.state.needs_redraw || self.state.cursor_dirty {
+            Some(Duration::ZERO)
+        } else {
+            let mut next = duration_until_next_minute();
+            if let Some(exp) = self.state.shell.next_notification_expiry() {
+                next = next.min(exp.max(Duration::from_millis(16)));
+            }
+            Some(next)
+        }
+    }
+
+    /// Advances clock, shell spring/droplet physics, and analytic window springs.
+    /// Returns `true` while any animation is active.
+    pub fn tick(&mut self, logical_w: f32, logical_h: f32) -> bool {
+        if self.state.shell.refresh_clock() {
+            self.mark_shell_dirty();
+        }
+        let dt = self.last_tick.elapsed().as_secs_f32();
+        self.last_tick = Instant::now();
+        let shell_anim = self.state.shell.tick(logical_w, logical_h, self.media.active, dt);
+        if shell_anim {
+            self.mark_shell_dirty();
+        }
+        let win_anim = self.state.tick_window_springs(dt);
+        shell_anim || win_anim
+    }
+
+    pub fn flush_and_refresh(&mut self) {
+        self.state.popups.cleanup();
+        self.state.space.refresh();
+        let _ = self.display.flush_clients();
+    }
+
+    /// Releases any held keyboard keys cleanly (called on focus loss or VT switch).
+    pub fn flush_stuck_keys(&mut self) {
+        let keyboard = self.state.seat.get_keyboard().unwrap();
+        let stuck: Vec<_> = keyboard.pressed_keys().into_iter().collect();
+        for keycode in stuck {
+            let serial = SERIAL_COUNTER.next_serial();
+            keyboard.input::<(), _>(
+                &mut self.state,
+                keycode,
+                KeyState::Released,
+                serial,
+                0,
+                |_, _, _| FilterResult::Forward,
+            );
+        }
+        self.state.suppressed_keys.clear();
+        self.state.mod_held = false;
+    }
+
+    pub fn apply_shell_action(&mut self, act: ShellAction) {
+        match act {
+            ShellAction::SwitchWorkspace(ws) => {
+                self.state.switch_workspace(ws);
+                self.mark_shell_dirty();
+            }
+            ShellAction::SpawnTerminal => self.state.spawn_terminal(),
+            ShellAction::LaunchApp { exec, terminal } => self.state.launch_app(&exec, terminal),
+            ShellAction::SetVolume(v) => self.sys.set_volume(v),
+            ShellAction::SetFrost(f) => {
+                self.glass.borrow_mut().glass_frost = f.clamp(0.0, 1.0);
+                self.mark_shell_dirty();
+            }
+            ShellAction::CycleQuality => {
+                let next_q = {
+                    let mut g = self.glass.borrow_mut();
+                    g.quality = match g.quality {
+                        Quality::Auto => Quality::Full,
+                        Quality::Full => Quality::Reduced,
+                        Quality::Reduced => Quality::Low,
+                        Quality::Low => Quality::Auto,
+                    };
+                    g.quality
+                };
+                info!("Glass quality -> {next_q:?}");
+                self.mark_shell_dirty();
+            }
+            ShellAction::ToggleWifi => {
+                self.sys.toggle_wifi();
+                self.mark_shell_dirty();
+            }
+            ShellAction::ToggleBluetooth => {
+                self.sys.toggle_bluetooth();
+                self.mark_shell_dirty();
+            }
+            ShellAction::MediaPrev => self.dbus.send_media(MediaCmd::Previous),
+            ShellAction::MediaPlayPause => self.dbus.send_media(MediaCmd::PlayPause),
+            ShellAction::MediaNext => self.dbus.send_media(MediaCmd::Next),
+            ShellAction::QuitCompositor => {
+                self.state.running = false;
+            }
+            ShellAction::SystemSuspend => {
+                info!("Session: suspending system via systemctl");
+                let _ = Command::new("systemctl").arg("suspend").spawn();
+            }
+            ShellAction::SystemReboot => {
+                info!("Session: rebooting system via systemctl");
+                let _ = Command::new("systemctl").arg("reboot").spawn();
+            }
+            ShellAction::ReloadConfig => {
+                self.reload_config();
+            }
+        }
+    }
+
+    /// Unified input handler for BOTH `winit` and `libinput` (bare-metal TTY).
+    /// `on_vt_switch` is invoked when `Ctrl + Alt + F1..F7` is pressed on a real TTY.
+    pub fn handle_input<B: InputBackend>(
+        &mut self,
+        event: InputEvent<B>,
+        phys_size: Size<i32, Physical>,
+        mut on_vt_switch: impl FnMut(i32),
+    ) {
+        let logical_w = phys_size.w as f64 / self.output_scale;
+        let logical_h = phys_size.h as f64 / self.output_scale;
+
+        match event {
+            InputEvent::Keyboard { event } => {
+                let serial = SERIAL_COUNTER.next_serial();
+                let time = Event::time_msec(&event);
+                let keycode = event.key_code();
+                let key_state = event.state();
+                let keyboard = self.state.seat.get_keyboard().unwrap();
+                let mut pending_action: Option<ShellAction> = None;
+                let mut pending_vt: Option<i32> = None;
+                let mut shell_touched = false;
+
+                keyboard.input::<(), _>(
+                    &mut self.state,
+                    keycode,
+                    key_state,
+                    serial,
+                    time,
+                    |state, modifiers, handle| {
+                        let mod_active = state.comp_mod.is_held(modifiers);
+                        state.mod_held = mod_active;
+
+                        if key_state == KeyState::Released && state.suppressed_keys.remove(&keycode) {
+                            return FilterResult::Intercept(());
+                        }
+
+                        let sym = handle.modified_sym();
+                        let raw = handle.raw_syms().first().copied().unwrap_or(sym);
+
+                        // Safe TTY VT switching (`Ctrl + Alt + F1..F7` or `XF86_Switch_VT_1..7`).
+                        if key_state == KeyState::Pressed {
+                            if let Some(vt) = keysym_to_vt(sym, raw, modifiers.ctrl && modifiers.alt) {
+                                pending_vt = Some(vt);
+                                state.suppressed_keys.insert(keycode);
+                                return FilterResult::Intercept(());
+                            }
+                        }
+
+                        // Hardware Volume / Media keys (work everywhere, pop Tahoe Liquid OSD!).
+                        if key_state == KeyState::Pressed {
+                            match sym {
+                                Keysym::XF86_AudioRaiseVolume => {
+                                    let v = state.shell.step_volume(0.05);
+                                    pending_action = Some(ShellAction::SetVolume(v));
+                                    shell_touched = true;
+                                    state.suppressed_keys.insert(keycode);
+                                    return FilterResult::Intercept(());
+                                }
+                                Keysym::XF86_AudioLowerVolume => {
+                                    let v = state.shell.step_volume(-0.05);
+                                    pending_action = Some(ShellAction::SetVolume(v));
+                                    shell_touched = true;
+                                    state.suppressed_keys.insert(keycode);
+                                    return FilterResult::Intercept(());
+                                }
+                                Keysym::XF86_AudioMute => {
+                                    let v = state.shell.toggle_mute();
+                                    pending_action = Some(ShellAction::SetVolume(v));
+                                    shell_touched = true;
+                                    state.suppressed_keys.insert(keycode);
+                                    return FilterResult::Intercept(());
+                                }
+                                Keysym::XF86_AudioPlay | Keysym::XF86_AudioPause => {
+                                    pending_action = Some(ShellAction::MediaPlayPause);
+                                    state.suppressed_keys.insert(keycode);
+                                    return FilterResult::Intercept(());
+                                }
+                                Keysym::XF86_AudioNext => {
+                                    pending_action = Some(ShellAction::MediaNext);
+                                    state.suppressed_keys.insert(keycode);
+                                    return FilterResult::Intercept(());
+                                }
+                                Keysym::XF86_AudioPrev => {
+                                    pending_action = Some(ShellAction::MediaPrev);
+                                    state.suppressed_keys.insert(keycode);
+                                    return FilterResult::Intercept(());
+                                }
+                                _ => {}
+                            }
+                        }
+
+                        // Spotlight Launcher typing capture (native LiquidTextEdit + LiquidScrollArea).
+                        if state.shell.is_launcher_open() {
+                            if key_state == KeyState::Pressed {
+                                if mod_active && raw == Keysym::space {
+                                    state.shell.toggle_launcher();
+                                } else {
+                                    match sym {
+                                        Keysym::Escape => {
+                                            state.shell.close_overlays();
+                                        }
+                                        Keysym::Return => {
+                                            pending_action = state.shell.launcher_activate();
+                                        }
+                                        Keysym::BackSpace => state.shell.launcher_backspace(),
+                                        Keysym::Delete => state.shell.launcher_delete(),
+                                        Keysym::Left => state.shell.launcher_move_caret(-1),
+                                        Keysym::Right => state.shell.launcher_move_caret(1),
+                                        Keysym::Home => state.shell.launcher_move_caret(-2),
+                                        Keysym::End => state.shell.launcher_move_caret(2),
+                                        Keysym::Up => state.shell.launcher_move(-1),
+                                        Keysym::Down | Keysym::Tab => state.shell.launcher_move(1),
+                                        Keysym::p | Keysym::P if modifiers.ctrl => state.shell.launcher_move(-1),
+                                        Keysym::n | Keysym::N if modifiers.ctrl => state.shell.launcher_move(1),
+                                        Keysym::u | Keysym::U if modifiers.ctrl => state.shell.launcher_clear(),
+                                        Keysym::w | Keysym::W if modifiers.ctrl => state.shell.launcher_delete_word(),
+                                        _ => {
+                                            if !modifiers.ctrl && !modifiers.alt && !modifiers.logo {
+                                                if let Some(ch) = sym.key_char() {
+                                                    state.shell.launcher_push_char(ch);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                shell_touched = true;
+                                state.needs_redraw = true;
+                                state.suppressed_keys.insert(keycode);
+                            }
+                            return FilterResult::Intercept(());
+                        }
+
+                        // Plain Escape dismisses Control Center, Context Menu, or Power Sheet.
+                        if key_state == KeyState::Pressed
+                            && sym == Keysym::Escape
+                            && !mod_active
+                            && state.shell.has_dismissible_overlay()
+                        {
+                            state.shell.close_overlays();
+                            shell_touched = true;
+                            state.needs_redraw = true;
+                            state.suppressed_keys.insert(keycode);
+                            return FilterResult::Intercept(());
+                        }
+
+                        if key_state == KeyState::Pressed && mod_active {
+                            if modifiers.ctrl {
+                                match raw {
+                                    Keysym::_1 => {
+                                        state.shell.set_preset(CardPreset::Regular);
+                                        shell_touched = true;
+                                        state.needs_redraw = true;
+                                        state.suppressed_keys.insert(keycode);
+                                        return FilterResult::Intercept(());
+                                    }
+                                    Keysym::_2 => {
+                                        state.shell.set_preset(CardPreset::Clear);
+                                        shell_touched = true;
+                                        state.needs_redraw = true;
+                                        state.suppressed_keys.insert(keycode);
+                                        return FilterResult::Intercept(());
+                                    }
+                                    Keysym::_3 => {
+                                        state.shell.set_preset(CardPreset::Thick);
+                                        shell_touched = true;
+                                        state.needs_redraw = true;
+                                        state.suppressed_keys.insert(keycode);
+                                        return FilterResult::Intercept(());
+                                    }
+                                    _ => {}
+                                }
+                            }
+
+                            if let Some(ws) = keysym_to_workspace(raw) {
+                                if modifiers.shift {
+                                    state.move_focused_to_workspace(ws);
+                                } else {
+                                    state.switch_workspace(ws);
+                                }
+                                shell_touched = true;
+                                state.suppressed_keys.insert(keycode);
+                                return FilterResult::Intercept(());
+                            }
+
+                            if let Some(dir) = keysym_to_direction(raw) {
+                                if modifiers.shift {
+                                    state.swap_direction(dir);
+                                } else {
+                                    state.focus_direction(dir);
+                                }
+                                shell_touched = true;
+                                state.suppressed_keys.insert(keycode);
+                                return FilterResult::Intercept(());
+                            }
+
+                            let handled = match raw {
+                                Keysym::space => {
+                                    state.shell.toggle_launcher();
+                                    shell_touched = true;
+                                    state.needs_redraw = true;
+                                    true
+                                }
+                                Keysym::c | Keysym::C => {
+                                    state.shell.toggle_control_center();
+                                    shell_touched = true;
+                                    state.needs_redraw = true;
+                                    true
+                                }
+                                Keysym::n | Keysym::N => {
+                                    state.shell.push_demo_notification();
+                                    shell_touched = true;
+                                    state.needs_redraw = true;
+                                    true
+                                }
+                                Keysym::f | Keysym::F => {
+                                    state.toggle_fullscreen_focused();
+                                    shell_touched = true;
+                                    true
+                                }
+                                Keysym::Return => {
+                                    state.spawn_terminal();
+                                    true
+                                }
+                                Keysym::q | Keysym::Q => {
+                                    state.close_focused_window();
+                                    shell_touched = true;
+                                    true
+                                }
+                                Keysym::v | Keysym::V => {
+                                    state.toggle_floating_focused();
+                                    shell_touched = true;
+                                    true
+                                }
+                                Keysym::g | Keysym::G => {
+                                    state.shell.toggle_lens_card();
+                                    shell_touched = true;
+                                    state.needs_redraw = true;
+                                    true
+                                }
+                                Keysym::minus => {
+                                    state.resize_focused(-0.05);
+                                    shell_touched = true;
+                                    true
+                                }
+                                Keysym::equal | Keysym::plus => {
+                                    state.resize_focused(0.05);
+                                    shell_touched = true;
+                                    true
+                                }
+                                Keysym::s | Keysym::S => {
+                                    if modifiers.shift {
+                                        state.toggle_window_in_scratchpad();
+                                    } else {
+                                        state.toggle_scratchpad();
+                                    }
+                                    shell_touched = true;
+                                    true
+                                }
+                                Keysym::r | Keysym::R if modifiers.shift => {
+                                    pending_action = Some(ShellAction::ReloadConfig);
+                                    shell_touched = true;
+                                    true
+                                }
+                                Keysym::e | Keysym::E if modifiers.shift => {
+                                    state.shell.toggle_power_dialog();
+                                    shell_touched = true;
+                                    true
+                                }
+                                Keysym::Escape => {
+                                    state.running = false;
+                                    true
+                                }
+                                _ => false,
+                            };
+                            if handled {
+                                state.suppressed_keys.insert(keycode);
+                                return FilterResult::Intercept(());
+                            }
+                        }
+                        FilterResult::Forward
+                    },
+                );
+
+                if shell_touched {
+                    self.mark_shell_dirty();
+                }
+                if let Some(vt) = pending_vt {
+                    self.flush_stuck_keys();
+                    on_vt_switch(vt);
+                }
+                if let Some(act) = pending_action {
+                    self.apply_shell_action(act);
+                }
+            }
+            InputEvent::PointerMotion { event } => {
+                let delta = Point::from((event.delta_x(), event.delta_y()));
+                let delta_unaccel = Point::from((event.delta_x_unaccel(), event.delta_y_unaccel()));
+                let utime = event.time();
+
+                // Always emit `zwp_relative_pointer_v1` events for 3D apps / FPS games.
+                let under = self.state.surface_under(self.state.pointer_location);
+                let pointer = self.state.seat.get_pointer().unwrap();
+                pointer.relative_motion(
+                    &mut self.state,
+                    under,
+                    &RelativeMotionEvent {
+                        delta,
+                        delta_unaccel,
+                        utime,
+                    },
+                );
+
+                if self.state.has_locked_pointer() {
+                    pointer.frame(&mut self.state);
+                    return;
+                }
+
+                let mut pos = self.state.pointer_location;
+                pos.x = (pos.x + delta.x).clamp(0.0, (logical_w - 1.0).max(0.0));
+                pos.y = (pos.y + delta.y).clamp(0.0, (logical_h - 1.0).max(0.0));
+                self.handle_pointer_position(pos, logical_w, logical_h, event.time_msec());
+                // Mark only cursor dirty (NOT primary plane!) so DRM Hardware Cursor moves at 0.00 ms GPU!
+                self.state.cursor_dirty = true;
+            }
+            InputEvent::PointerMotionAbsolute { event } => {
+                let pos: Point<f64, Logical> = (
+                    event.x_transformed(phys_size.w) / self.output_scale,
+                    event.y_transformed(phys_size.h) / self.output_scale,
+                )
+                    .into();
+                self.handle_pointer_position(pos, logical_w, logical_h, event.time_msec());
+                self.state.cursor_dirty = true;
+            }
+            InputEvent::PointerButton { event } => {
+                let serial = SERIAL_COUNTER.next_serial();
+                let button = event.button_code();
+                let pressed = event.state() == ButtonState::Pressed;
+                let pos = self.state.pointer_location;
+
+                if button == 0x110 {
+                    if !pressed && self.state.window_drag.is_some() {
+                        self.state.window_drag = None;
+                        return;
+                    }
+
+                    if pressed && self.state.mod_held {
+                        if let Some((window, loc)) = self
+                            .state
+                            .space
+                            .element_under(pos)
+                            .map(|(w, l)| (w.clone(), l))
+                        {
+                            if let Some(id) = self.state.find_window_id(&window) {
+                                if !self.state.layout.is_floating(id) {
+                                    self.state.layout.toggle_floating(id);
+                                    self.state.layout.move_floating(id, loc.x, loc.y);
+                                    self.state.sync_layout();
+                                    self.mark_shell_dirty();
+                                }
+                                self.state.window_drag = Some(WindowDrag {
+                                    id,
+                                    initial_window_loc: loc,
+                                    initial_pointer_loc: pos,
+                                });
+                                return;
+                            }
+                        }
+                    }
+
+                    // Do not intercept clicks on hidden top bar/dock during pure fullscreen.
+                    let shell_interactive =
+                        !self.state.has_fullscreen() || self.state.shell.has_visible_overlay();
+                    if shell_interactive {
+                        let (consumed, dirty, action) = self.state.shell.on_pointer_button(
+                            pressed,
+                            self.state.mod_held,
+                            logical_w as f32,
+                            logical_h as f32,
+                            self.media.active,
+                        );
+                        if dirty {
+                            self.mark_shell_dirty();
+                        }
+                        if let Some(act) = action {
+                            self.apply_shell_action(act);
+                        }
+                        if consumed {
+                            return;
+                        }
+                    }
+
+                    if pressed {
+                        self.state.focus_window_under(pos);
+                        self.mark_shell_dirty();
+                    }
+                } else if button == 0x111 && pressed && !self.state.mod_held {
+                    // Right-click on empty desktop opens native Liquid Glass Context Menu!
+                    if self.state.surface_under(pos).is_none()
+                        && (!self.state.has_fullscreen() || self.state.shell.has_visible_overlay())
+                    {
+                        self.state.shell.open_desktop_context_menu();
+                        self.mark_shell_dirty();
+                        return;
+                    }
+                }
+
+                // Prevent stray button-release events from reaching Wayland clients when the
+                // matching press was consumed by the Liquid Glass shell or window drag.
+                if pressed {
+                    self.state.client_pressed_buttons.insert(button);
+                } else if !self.state.client_pressed_buttons.remove(&button) {
+                    return;
+                }
+
+                let pointer = self.state.seat.get_pointer().unwrap();
+                pointer.button(
+                    &mut self.state,
+                    &ButtonEvent {
+                        button,
+                        state: event.state(),
+                        serial,
+                        time: event.time_msec(),
+                    },
+                );
+                pointer.frame(&mut self.state);
+            }
+            InputEvent::PointerAxis { event } => {
+                let source = event.source();
+                let horizontal = event.amount(Axis::Horizontal).unwrap_or_else(|| {
+                    event.amount_v120(Axis::Horizontal).unwrap_or(0.0) * 15.0 / 120.0
+                });
+                let vertical = event.amount(Axis::Vertical).unwrap_or_else(|| {
+                    event.amount_v120(Axis::Vertical).unwrap_or(0.0) * 15.0 / 120.0
+                });
+
+                if vertical != 0.0 && (!self.state.has_fullscreen() || self.state.shell.has_visible_overlay()) {
+                    let (consumed, act) = self.state.shell.on_pointer_scroll(vertical as f32, logical_w as f32);
+                    if let Some(act) = act {
+                        self.apply_shell_action(act);
+                    }
+                    if consumed {
+                        self.mark_shell_dirty();
+                        return;
+                    }
+                }
+
+                let mut frame = AxisFrame::new(event.time_msec()).source(source);
+                if horizontal != 0.0 {
+                    frame = frame.value(Axis::Horizontal, horizontal);
+                }
+                if vertical != 0.0 {
+                    frame = frame.value(Axis::Vertical, vertical);
+                }
+                if source == AxisSource::Finger {
+                    if event.amount(Axis::Horizontal) == Some(0.0) {
+                        frame = frame.stop(Axis::Horizontal);
+                    }
+                    if event.amount(Axis::Vertical) == Some(0.0) {
+                        frame = frame.stop(Axis::Vertical);
+                    }
+                }
+                let pointer = self.state.seat.get_pointer().unwrap();
+                pointer.axis(&mut self.state, frame);
+                pointer.frame(&mut self.state);
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_pointer_position(
+        &mut self,
+        pos: Point<f64, Logical>,
+        logical_w: f64,
+        logical_h: f64,
+        time: u32,
+    ) {
+        self.state.pointer_location = pos;
+
+        if let Some(drag) = &self.state.window_drag {
+            let delta = pos - drag.initial_pointer_loc;
+            let nx = drag.initial_window_loc.x + delta.x.round() as i32;
+            let ny = drag.initial_window_loc.y + delta.y.round() as i32;
+            let id = drag.id;
+            self.state.layout.move_floating(id, nx, ny);
+            self.state.sync_layout();
+            self.mark_shell_dirty();
+            return;
+        }
+
+        if !self.state.has_fullscreen() || self.state.shell.has_visible_overlay() {
+            let (shell_dirty, shell_action) = self.state.shell.on_pointer_motion(
+                vec2(pos.x as f32, pos.y as f32),
+                logical_w as f32,
+                logical_h as f32,
+            );
+            if shell_dirty {
+                self.mark_shell_dirty();
+            }
+            if let Some(act) = shell_action {
+                self.apply_shell_action(act);
+            }
+
+            if self.state.shell.is_capturing_pointer() {
+                return;
+            }
+        }
+
+        let serial = SERIAL_COUNTER.next_serial();
+        let under = self.state.surface_under(pos);
+        let entered_surf = under.as_ref().map(|(s, _)| s.clone());
+        let pointer = self.state.seat.get_pointer().unwrap();
+        pointer.motion(
+            &mut self.state,
+            under,
+            &MotionEvent {
+                location: pos,
+                serial,
+                time,
+            },
+        );
+        pointer.frame(&mut self.state);
+        if let Some(surf) = entered_surf {
+            self.state.maybe_activate_pointer_constraint(&surf);
+        }
+    }
+
+    /// Builds the ordered front-to-back render element list for Smithay's `DrmCompositor`:
+    /// `[Cursor (Hardware Plane!), GlassOverlay, Windows + Popups, Wallpaper]`.
+    ///
+    /// - During pure fullscreen (no shell overlays), omits `GlassOverlay` & `Wallpaper` so
+    ///   `DrmCompositor` engages **Zero-Copy Direct Scanout** automatically!
+    /// - When only the mouse moves over windows, `GlassOverlay` & `Wallpaper` commits do NOT
+    ///   change, so `DrmCompositor` updates ONLY the **DRM Hardware Cursor Plane** (0.00 ms GPU!).
+    pub fn build_drm_elements<'a>(
+        &'a mut self,
+        renderer: &mut GlowRenderer,
+        phys_size: Size<i32, Physical>,
+    ) -> Vec<VitraDrmElement<'a>> {
+        let scale_f64 = self.output_scale;
+        let scale = Scale::from(scale_f64);
+        let logical_w = phys_size.w as f32 / scale_f64 as f32;
+        let logical_h = phys_size.h as f32 / scale_f64 as f32;
+        let elapsed = self.start_time.elapsed().as_secs_f32();
+        let has_fullscreen = self.state.has_fullscreen();
+        let show_shell = !has_fullscreen || self.state.shell.has_visible_overlay();
+
+        // 1. Pre-compute shell snapshot & build shell frame cleanly before borrowing `self`.
+        if show_shell {
+            let (gpu_ms, quality, left_d, center_d, right_d, launch_d, cc_d, dock_d) = {
+                let g = self.glass.borrow();
+                (
+                    g.frame_stats.gpu_ms,
+                    g.quality,
+                    g.adaptive_darkness(BAR_ID_LEFT).unwrap_or(0.75),
+                    g.adaptive_darkness(BAR_ID_CENTER).unwrap_or(0.75),
+                    g.adaptive_darkness(BAR_ID_RIGHT).unwrap_or(0.75),
+                    g.adaptive_darkness(LAUNCHER_GLASS_ID).unwrap_or(0.78),
+                    g.adaptive_darkness(CONTROL_CENTER_GLASS_ID).unwrap_or(0.78),
+                    g.adaptive_darkness(DOCK_GLASS_ID).unwrap_or(0.78),
+                )
+            };
+
+            let system_status = SystemStatus {
+                wifi_on: self.sys.wifi_on(),
+                bt_on: self.sys.bt_on(),
+                quality,
+                lens_card_on: self.state.shell.show_lens_card,
+                gpu_ms,
+            };
+            let workspaces = self.state.layout.workspace_summaries();
+            let active_workspace = self.state.layout.active_workspace();
+            let focused_floating = self.state.focused_is_floating();
+            let mod_label = self.state.comp_mod.label();
+
+            // Split-field borrow cached title & placements with ZERO heap cloning!
+            let state = &mut self.state;
+            let active_title = state.focused_title_cache.as_str();
+            let placements = state.cached_placements.as_slice();
+            let snap = ShellSnapshot {
+                output_w: logical_w,
+                output_h: logical_h,
+                mod_label,
+                workspaces,
+                active_workspace,
+                active_title,
+                focused_floating,
+                has_fullscreen,
+                placements,
+                system: system_status,
+                media: &self.media,
+                left_darkness: left_d,
+                center_darkness: center_d,
+                right_darkness: right_d,
+                launcher_darkness: launch_d,
+                cc_darkness: cc_d,
+                dock_darkness: dock_d,
+            };
+            // Build frame into `self.state.shell`'s reusable internal buffers.
+            let _ = state.shell.build_frame(&snap);
+        }
+
+        let shell_changed = std::mem::replace(&mut self.shell_dirty_for_drm, false);
+        self.last_drm_perf.set((0, 0, 0, 0));
+
+        let mut elements: Vec<VitraDrmElement<'a>> = Vec::with_capacity(16);
+
+        // 2. Hardware Cursor Plane element (front-most, `Kind::Cursor`).
+        let cursor_phys = self.state.pointer_location.to_physical(scale);
+        match &self.state.cursor_status {
+            CursorImageStatus::Hidden => {}
+            CursorImageStatus::Surface(surf) => {
+                let hotspot = with_states(surf, |states| {
+                    states
+                        .data_map
+                        .get::<CursorImageSurfaceData>()
+                        .map(|d| d.lock().unwrap().hotspot)
+                        .unwrap_or_default()
+                });
+                let loc: Point<i32, Physical> = (
+                    cursor_phys.x.round() as i32 - (hotspot.x as f64 * scale_f64).round() as i32,
+                    cursor_phys.y.round() as i32 - (hotspot.y as f64 * scale_f64).round() as i32,
+                )
+                    .into();
+                let cursor_elems: Vec<WaylandSurfaceRenderElement<GlowRenderer>> =
+                    render_elements_from_surface_tree(renderer, surf, loc, scale, 1.0, Kind::Cursor);
+                for ce in cursor_elems {
+                    elements.push(VitraDrmElement::CursorSurf(ce));
+                }
+            }
+            CursorImageStatus::Named(_) => {
+                if let Ok(elem) = MemoryRenderBufferRenderElement::from_buffer(
+                    renderer,
+                    cursor_phys,
+                    &self.default_cursor_buf,
+                    None,
+                    None,
+                    None,
+                    Kind::Cursor,
+                ) {
+                    elements.push(VitraDrmElement::CursorMem(elem));
+                }
+            }
+        }
+
+        // Move any pending screencopy / screenshot requests into `RefCell` buffers for GL capture.
+        if !self.state.pending_screencopies.is_empty() {
+            self.capture_screencopies
+                .borrow_mut()
+                .append(&mut self.state.pending_screencopies);
+        }
+        if !self.state.pending_screenshots.is_empty() {
+            self.capture_screenshots
+                .borrow_mut()
+                .append(&mut self.state.pending_screenshots);
+        }
+        let has_capture = !self.capture_screencopies.borrow().is_empty()
+            || !self.capture_screenshots.borrow().is_empty();
+        if has_capture {
+            self.glass_commit.increment();
+        }
+
+        // 3. Liquid Glass + UI Overlay element (or capture-only overlay during fullscreen screenshot!).
+        if show_shell || has_capture {
+            let (base_glass, base_ui, lens_glass) = if show_shell {
+                self.state.shell.last_frame_slices()
+            } else {
+                (&[][..], &[][..], &[][..])
+            };
+            if !base_glass.is_empty() || !base_ui.is_empty() || !lens_glass.is_empty() || has_capture {
+                elements.push(VitraDrmElement::GlassOverlay(GlassOverlayElement {
+                    id: self.glass_id.clone(),
+                    commit: self.glass_commit,
+                    size: phys_size,
+                    scale: scale_f64 as f32,
+                    elapsed,
+                    y_down_fbo: true,
+                    shell_changed,
+                    base_glass,
+                    base_ui,
+                    lens_glass,
+                    glass: &self.glass,
+                    ui: &self.ui,
+                    perf_out: &self.last_drm_perf,
+                    pending_screencopies: &self.capture_screencopies,
+                    pending_screenshots: &self.capture_screenshots,
+                }));
+            }
+        }
+
+        // 4. Wayland windows & popups (front-to-back).
+        if let Ok(space_elems) =
+            self.state
+                .space
+                .render_elements_for_output(renderer, &self.state.output, 1.0)
+        {
+            for elem in space_elems {
+                elements.push(VitraDrmElement::Window(elem));
+            }
+        }
+
+        // 4b. Native Liquid Glass backdrops behind blurred translucent apps (`org_kde_kwin_blur_manager`).
+        self.state.collect_blurred_window_glass(&mut self.app_glass_buf);
+        if !self.app_glass_buf.is_empty() {
+            if shell_changed {
+                self.app_glass_commit.increment();
+            }
+            elements.push(VitraDrmElement::AppGlass(AppGlassElement {
+                id: self.app_glass_id.clone(),
+                commit: self.app_glass_commit,
+                size: phys_size,
+                scale: scale_f64 as f32,
+                elapsed,
+                y_down_fbo: true,
+                panels: &self.app_glass_buf,
+                wallpaper: &self.wallpaper,
+                glass: &self.glass,
+            }));
+        }
+
+        // 5. Opaque baked wallpaper (omitted in pure fullscreen when no app glass needs backdrop!).
+        if !has_fullscreen || !self.app_glass_buf.is_empty() {
+            elements.push(VitraDrmElement::Wallpaper(WallpaperElement {
+                id: self.wallpaper_id.clone(),
+                commit: self.wallpaper_commit,
+                size: phys_size,
+                y_down_fbo: true,
+                wallpaper: &self.wallpaper,
+            }));
+        }
+
+        elements
+    }
+
+    pub fn record_drm_frame_diag(&mut self, primary_redrawn: bool, direct_scanout: bool) {
+        if direct_scanout {
+            self.drm_direct_scanout_frames += 1;
+        } else if primary_redrawn {
+            self.drm_primary_frames += 1;
+        } else {
+            self.drm_cursor_only_frames += 1;
+        }
+    }
+
+    pub fn maybe_log_drm_perf(&mut self, phys_size: Size<i32, Physical>, direct_scanout: bool) {
+        if self.last_perf_log.elapsed() < Duration::from_secs(2) {
+            return;
+        }
+        self.last_perf_log = Instant::now();
+        let (total_captured_px, total_regions, total_panels, glass_passes) = self.last_drm_perf.get();
+        let st = self.glass.borrow().frame_stats;
+        let pct = (total_captured_px as f64 / (phys_size.w as f64 * phys_size.h as f64).max(1.0)) * 100.0;
+        let gpu_str = st
+            .gpu_ms
+            .map(|ms| format!("{ms:.2} ms"))
+            .unwrap_or_else(|| "n/a".into());
+        let app_glass = self.app_glass_buf.len();
+        let prim = std::mem::take(&mut self.drm_primary_frames);
+        let cur = std::mem::take(&mut self.drm_cursor_only_frames);
+        let ds = std::mem::take(&mut self.drm_direct_scanout_frames);
+        let mode = if direct_scanout { " [DIRECT-SCANOUT]" } else { "" };
+        info!(
+            "perf | glass GPU: {gpu_str} | passes: {glass_passes} | captured: {pct:.1}% ({total_regions}r) | panels: {total_panels} (+{app_glass} app) | drm: {prim}p/{cur}c/{ds}ds | quality: {:?}{mode}",
+            st.quality
+        );
+    }
+
+    /// Direct framebuffer renderer used by nested `winit` mode (single `GlStateGuard`, zero alloc!).
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_into_bound_framebuffer(
+        &mut self,
+        renderer: &mut GlowRenderer,
+        framebuffer: &mut GlesTarget<'_>,
+        size: Size<i32, Physical>,
+        transform: Transform,
+        y_down_fbo: bool,
+        draw_cursor: bool,
+    ) -> Result<SyncPoint, String> {
+        let scale = Scale::from(self.output_scale);
+        let logical_w = size.w as f32 / self.output_scale as f32;
+        let logical_h = size.h as f32 / self.output_scale as f32;
+        let elapsed = self.start_time.elapsed().as_secs_f32();
+        let has_fullscreen = self.state.has_fullscreen();
+
+        let (gpu_ms, quality, left_d, center_d, right_d, launch_d, cc_d, dock_d) = {
+            let g = self.glass.borrow();
+            (
+                g.frame_stats.gpu_ms,
+                g.quality,
+                g.adaptive_darkness(BAR_ID_LEFT).unwrap_or(0.75),
+                g.adaptive_darkness(BAR_ID_CENTER).unwrap_or(0.75),
+                g.adaptive_darkness(BAR_ID_RIGHT).unwrap_or(0.75),
+                g.adaptive_darkness(LAUNCHER_GLASS_ID).unwrap_or(0.78),
+                g.adaptive_darkness(CONTROL_CENTER_GLASS_ID).unwrap_or(0.78),
+                g.adaptive_darkness(DOCK_GLASS_ID).unwrap_or(0.78),
+            )
+        };
+
+        let system_status = SystemStatus {
+            wifi_on: self.sys.wifi_on(),
+            bt_on: self.sys.bt_on(),
+            quality,
+            lens_card_on: self.state.shell.show_lens_card,
+            gpu_ms,
+        };
+
+        let space_elements = self
+            .state
+            .space
+            .render_elements_for_output(renderer, &self.state.output, 1.0)
+            .unwrap_or_default();
+
+        let full_damage = [Rectangle::from_size(size)];
+        let mut frame = renderer
+            .render(framebuffer, size, transform)
+            .map_err(|e| format!("renderer.render failed: {e}"))?;
+
+        // 1. Opaque baked wallpaper + optional native Liquid Glass behind blurred apps (`org_kde_kwin_blur_manager`).
+        self.state.collect_blurred_window_glass(&mut self.app_glass_buf);
+        if !has_fullscreen || !self.app_glass_buf.is_empty() {
+            let _ = frame.with_context(|gl| {
+                let guard = GlStateGuard::capture(Arc::clone(gl));
+                let draw_fbo = guard.draw_fbo();
+                let read_fbo = guard.read_fbo();
+                self.wallpaper
+                    .borrow_mut()
+                    .draw_unchecked(size.w, size.h, y_down_fbo, draw_fbo, None);
+                if !self.app_glass_buf.is_empty() {
+                    let _ = self.glass.borrow_mut().render_over_framebuffer_unchecked(
+                        size.w,
+                        size.h,
+                        self.output_scale as f32,
+                        elapsed,
+                        y_down_fbo,
+                        draw_fbo,
+                        read_fbo,
+                        &self.app_glass_buf,
+                    );
+                }
+            });
+        }
+
+        // 2. Live Wayland windows & popups (back-to-front).
+        for elem in space_elements.iter().rev() {
+            let src = elem.src();
+            let dst = elem.geometry(scale);
+            let _ = elem.draw(&mut frame, src, dst, &full_damage, &[]);
+        }
+
+        // 3. Build shell frame using borrowed references (zero per-frame clones!).
+        let workspaces = self.state.layout.workspace_summaries();
+        let active_workspace = self.state.layout.active_workspace();
+        let focused_floating = self.state.focused_is_floating();
+        let mod_label = self.state.comp_mod.label();
+        let state = &mut self.state;
+        let active_title = state.focused_title_cache.as_str();
+        let placements = state.cached_placements.as_slice();
+        let snap = ShellSnapshot {
+            output_w: logical_w,
+            output_h: logical_h,
+            mod_label,
+            workspaces,
+            active_workspace,
+            active_title,
+            focused_floating,
+            has_fullscreen,
+            placements,
+            system: system_status,
+            media: &self.media,
+            left_darkness: left_d,
+            center_darkness: center_d,
+            right_darkness: right_d,
+            launcher_darkness: launch_d,
+            cc_darkness: cc_d,
+            dock_darkness: dock_d,
+        };
+        let shell_frame = state.shell.build_frame(&snap);
+
+        let mut total_captured_px = 0u64;
+        let mut total_regions = 0u32;
+        let mut total_panels = 0u32;
+        let mut glass_passes = 0u32;
+
+        let cursor_cmds = if draw_cursor && !matches!(state.cursor_status, CursorImageStatus::Hidden) {
+            let p = vec2(state.pointer_location.x as f32, state.pointer_location.y as f32);
+            Some([
+                UiCmd::Rect {
+                    rect: Rect::from_center_size(p, vec2(15.0, 15.0)),
+                    corner: Corner::Capsule,
+                    color: Color::rgba(0.05, 0.08, 0.14, 0.55),
+                    color2: None,
+                    gradient_dir: vec2(0.0, 0.0),
+                    stroke: 0.0,
+                    soft: 1.4,
+                },
+                UiCmd::Rect {
+                    rect: Rect::from_center_size(p, vec2(11.0, 11.0)),
+                    corner: Corner::Capsule,
+                    color: Color::rgba(1.0, 1.0, 1.0, 0.96),
+                    color2: None,
+                    gradient_dir: vec2(0.0, 0.0),
+                    stroke: 1.8,
+                    soft: 0.0,
+                },
+                UiCmd::Rect {
+                    rect: Rect::from_center_size(p, vec2(4.0, 4.0)),
+                    corner: Corner::Capsule,
+                    color: Color::rgba(0.35, 0.78, 1.0, 0.98),
+                    color2: None,
+                    gradient_dir: vec2(0.0, 0.0),
+                    stroke: 0.0,
+                    soft: 0.0,
+                },
+            ])
+        } else {
+            None
+        };
+
+        // 4. Single `GlStateGuard` around Pass 1 Glass + UI + Pass 2 Lenses + Cursor!
+        let _ = frame.with_context(|gl| {
+            let guard = GlStateGuard::capture(Arc::clone(gl));
+            let draw_fbo = guard.draw_fbo();
+            let read_fbo = guard.read_fbo();
+            let mut glass = self.glass.borrow_mut();
+            let mut ui = self.ui.borrow_mut();
+
+            glass.begin_frame();
+            if !shell_frame.base_glass.is_empty() {
+                if let Err(err) = glass.render_over_framebuffer_unchecked(
+                    size.w,
+                    size.h,
+                    self.output_scale as f32,
+                    elapsed,
+                    y_down_fbo,
+                    draw_fbo,
+                    read_fbo,
+                    shell_frame.base_glass,
+                ) {
+                    error!("vitra-glass pass 1 error: {err}");
+                } else {
+                    total_captured_px += glass.frame_stats.captured_px;
+                    total_regions += glass.frame_stats.capture_regions;
+                    total_panels += glass.frame_stats.glass_count;
+                    glass_passes += 1;
+                }
+            }
+
+            if !shell_frame.base_ui.is_empty() {
+                ui.render_unchecked(
+                    size.w,
+                    size.h,
+                    self.output_scale as f32,
+                    y_down_fbo,
+                    shell_frame.base_ui,
+                );
+            }
+
+            if !shell_frame.lens_glass.is_empty() {
+                if let Err(err) = glass.render_over_framebuffer_unchecked(
+                    size.w,
+                    size.h,
+                    self.output_scale as f32,
+                    elapsed,
+                    y_down_fbo,
+                    draw_fbo,
+                    read_fbo,
+                    shell_frame.lens_glass,
+                ) {
+                    error!("vitra-glass pass 2 (lenses) error: {err}");
+                } else {
+                    total_captured_px += glass.frame_stats.captured_px;
+                    total_regions += glass.frame_stats.capture_regions;
+                    total_panels += glass.frame_stats.glass_count;
+                    glass_passes += 1;
+                }
+            }
+
+            if let Some(cursor) = &cursor_cmds {
+                ui.render_unchecked(size.w, size.h, self.output_scale as f32, y_down_fbo, cursor);
+            }
+
+            if !state.pending_screencopies.is_empty() || !state.pending_screenshots.is_empty() {
+                unsafe {
+                    fulfill_captures(
+                        gl,
+                        size.w,
+                        size.h,
+                        y_down_fbo,
+                        &mut state.pending_screencopies,
+                        &mut state.pending_screenshots,
+                    );
+                }
+            }
+        });
+
+        if self.last_perf_log.elapsed() >= Duration::from_secs(2) {
+            self.last_perf_log = Instant::now();
+            let st = self.glass.borrow().frame_stats;
+            let pct = (total_captured_px as f64 / (size.w as f64 * size.h as f64).max(1.0)) * 100.0;
+            let gpu_str = st
+                .gpu_ms
+                .map(|ms| format!("{ms:.2} ms"))
+                .unwrap_or_else(|| "n/a".into());
+            info!(
+                "perf | glass GPU: {gpu_str} | passes: {glass_passes} | captured: {pct:.1}% ({total_regions} regions) | panels: {total_panels} | quality: {:?}",
+                st.quality
+            );
+        }
+
+        frame.finish().map_err(|e| format!("frame finish error: {e}"))
+    }
+
+    pub fn send_frame_callbacks(&self) {
+        let now_dur = self.start_time.elapsed();
+        let output = &self.state.output;
+        self.state.space.elements().for_each(|window| {
+            window.send_frame(output, now_dur, Some(Duration::ZERO), |_, _| Some(output.clone()));
+        });
+    }
+}
+
+/// Pre-rasterizes a crisp 24×24 macOS-style black-core / white-outline arrow pointer
+/// for the bare-metal DRM Hardware Cursor Plane (premultiplied ARGB8888, hotspot at 0,0).
+fn build_arrow_cursor_buffer() -> MemoryRenderBuffer {
+    const W: i32 = 24;
+    const H: i32 = 24;
+    // Crisp arrow polygon vertices (hotspot at top-left (1, 1)).
+    let poly: [(f32, f32); 7] = [
+        (1.0, 1.0),
+        (1.0, 19.0),
+        (5.5, 14.8),
+        (8.6, 21.5),
+        (11.4, 20.2),
+        (8.3, 13.6),
+        (14.5, 13.6),
+    ];
+
+    let mut data = vec![0u8; (W * H * 4) as usize];
+    for y in 0..H {
+        for x in 0..W {
+            let px = x as f32 + 0.5;
+            let py = y as f32 + 0.5;
+            let dist = sd_polygon(px, py, &poly);
+            // Inside: dark charcoal core; border [-0.5..1.5]: crisp pure white rim; soft drop shadow.
+            let (r, g, b, a) = if dist < 0.0 {
+                // Smooth inner edge into white rim.
+                let t = ((-dist) / 1.1).clamp(0.0, 1.0);
+                let c = 1.0 - t * 0.90;
+                (c, c, c, 1.0)
+            } else if dist < 1.5 {
+                let a = (1.0 - (dist - 0.5).max(0.0)).clamp(0.0, 1.0);
+                (1.0, 1.0, 1.0, a)
+            } else if dist < 3.2 {
+                let s = (1.0 - (dist - 1.5) / 1.7).clamp(0.0, 1.0);
+                let a = s * s * 0.35;
+                (0.0, 0.0, 0.0, a)
+            } else {
+                (0.0, 0.0, 0.0, 0.0)
+            };
+
+            // Fourcc::Argb8888 in little-endian memory layout is [B, G, R, A] (premultiplied).
+            let idx = ((y * W + x) * 4) as usize;
+            data[idx] = (b * a * 255.0).round() as u8;
+            data[idx + 1] = (g * a * 255.0).round() as u8;
+            data[idx + 2] = (r * a * 255.0).round() as u8;
+            data[idx + 3] = (a * 255.0).round() as u8;
+        }
+    }
+
+    MemoryRenderBuffer::from_slice(&data, Fourcc::Argb8888, (W, H), 1, Transform::Normal, None)
+}
+
+fn sd_polygon(px: f32, py: f32, poly: &[(f32, f32)]) -> f32 {
+    let mut min_d2 = f32::MAX;
+    let mut inside = false;
+    let n = poly.len();
+    for i in 0..n {
+        let (ax, ay) = poly[i];
+        let (bx, by) = poly[(i + 1) % n];
+        let ex = bx - ax;
+        let ey = by - ay;
+        let wx = px - ax;
+        let wy = py - ay;
+        let denom = ex * ex + ey * ey;
+        let t = if denom > 1e-6 {
+            ((wx * ex + wy * ey) / denom).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let dx = wx - ex * t;
+        let dy = wy - ey * t;
+        min_d2 = min_d2.min(dx * dx + dy * dy);
+
+        let cond = (ay > py) != (by > py);
+        if cond {
+            let x_int = ax + (py - ay) * (bx - ax) / (by - ay);
+            if px < x_int {
+                inside = !inside;
+            }
+        }
+    }
+    let d = min_d2.sqrt();
+    if inside { -d } else { d }
+}
+
+fn duration_until_next_minute() -> Duration {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() % 60)
+        .unwrap_or(0);
+    Duration::from_secs((60 - secs).max(1))
+}
+
+fn keysym_to_workspace(sym: Keysym) -> Option<u8> {
+    match sym {
+        Keysym::_1 => Some(1),
+        Keysym::_2 => Some(2),
+        Keysym::_3 => Some(3),
+        Keysym::_4 => Some(4),
+        Keysym::_5 => Some(5),
+        Keysym::_6 => Some(6),
+        Keysym::_7 => Some(7),
+        Keysym::_8 => Some(8),
+        Keysym::_9 => Some(9),
+        _ => None,
+    }
+}
+
+fn keysym_to_direction(sym: Keysym) -> Option<Direction> {
+    match sym {
+        Keysym::h | Keysym::H | Keysym::Left => Some(Direction::Left),
+        Keysym::l | Keysym::L | Keysym::Right => Some(Direction::Right),
+        Keysym::k | Keysym::K | Keysym::Up => Some(Direction::Up),
+        Keysym::j | Keysym::J | Keysym::Down => Some(Direction::Down),
+        _ => None,
+    }
+}
+
+fn keysym_to_vt(sym: Keysym, raw: Keysym, ctrl_alt: bool) -> Option<i32> {
+    match sym {
+        Keysym::XF86_Switch_VT_1 => return Some(1),
+        Keysym::XF86_Switch_VT_2 => return Some(2),
+        Keysym::XF86_Switch_VT_3 => return Some(3),
+        Keysym::XF86_Switch_VT_4 => return Some(4),
+        Keysym::XF86_Switch_VT_5 => return Some(5),
+        Keysym::XF86_Switch_VT_6 => return Some(6),
+        Keysym::XF86_Switch_VT_7 => return Some(7),
+        _ => {}
+    }
+    if ctrl_alt {
+        match raw {
+            Keysym::F1 => Some(1),
+            Keysym::F2 => Some(2),
+            Keysym::F3 => Some(3),
+            Keysym::F4 => Some(4),
+            Keysym::F5 => Some(5),
+            Keysym::F6 => Some(6),
+            Keysym::F7 => Some(7),
+            _ => None,
+        }
+    } else {
+        None
+    }
+}

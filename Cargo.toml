@@ -1,0 +1,43 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/vitra-glass",
+    "crates/vitra-layout",
+    "crates/vitra-shell",
+    "crates/vitra-compositor",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+bytemuck = { version = "1.25", features = ["derive"] }
+fontdue = "0.9"
+glow = "0.16"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+libc = "0.2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+zbus = "6.8"
+smithay = { version = "0.7.1", default-features = false, features = [
+    "backend_winit",
+    "backend_drm",
+    "backend_gbm",
+    "backend_egl",
+    "backend_udev",
+    "backend_libinput",
+    "backend_session_libseat",
+    "renderer_gl",
+    "renderer_glow",
+    "wayland_frontend",
+    "desktop",
+    "use_system_lib",
+] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+opt-level = 3
+strip = "symbols"

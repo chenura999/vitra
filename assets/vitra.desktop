@@ -1,0 +1,7 @@
+[Desktop Entry]
+Name=Vitra
+Comment=Native Rust Liquid Glass Tiling Wayland Compositor
+Exec=vitra-compositor --backend drm
+TryExec=vitra-compositor
+Type=Application
+DesktopNames=Vitra

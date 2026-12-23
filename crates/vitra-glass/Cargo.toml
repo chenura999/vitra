@@ -1,0 +1,12 @@
+[package]
+name = "vitra-glass"
+description = "High-performance OpenGL ES 3.2 Liquid Glass optical renderer for Wayland compositors"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bytemuck.workspace = true
+fontdue.workspace = true
+glow.workspace = true
+tracing.workspace = true
