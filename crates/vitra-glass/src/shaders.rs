@@ -620,6 +620,7 @@ const uint RRECT = 0u;
 const uint GLYPH = 1u;
 const uint ARC = 2u;
 const uint LINE = 3u;
+const uint IMAGE = 4u;
 
 out vec2 v_p;
 out vec2 v_uv;
@@ -679,11 +680,13 @@ layout(std430, binding = 1) readonly buffer Shapes {
 };
 
 layout(binding = 0) uniform sampler2D u_glyphs;
+layout(binding = 1) uniform sampler2D u_icons;
 
 const uint RRECT = 0u;
 const uint GLYPH = 1u;
 const uint ARC = 2u;
 const uint LINE = 3u;
+const uint IMAGE = 4u;
 
 in vec2 v_p;
 in vec2 v_uv;
@@ -720,6 +723,16 @@ void main() {
     vec4 color = s.color;
     vec2 center = (s.rect.xy + s.rect.zw) * 0.5;
     vec2 half_ext = (s.rect.zw - s.rect.xy) * 0.5;
+
+    if (s.kind == IMAGE) {
+        vec4 tex = textureLod(u_icons, v_uv, 0.0);
+        float mask = (s.radius.x > 0.5)
+            ? edge_aa(sd_squircle(p - center, half_ext, s.radius, s.power))
+            : 1.0;
+        float a = s.color.a * mask;
+        frag_color = vec4(tex.rgb * s.color.rgb * a, tex.a * a);
+        return;
+    }
 
     if (s.kind == GLYPH) {
         cov = textureLod(u_glyphs, v_uv, 0.0).r;

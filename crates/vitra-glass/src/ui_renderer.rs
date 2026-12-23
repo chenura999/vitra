@@ -14,15 +14,23 @@ use fontdue::{Font, FontSettings};
 use glow::HasContext;
 use tracing::{info, warn};
 
+use crate::icons::{ICON_PX, IconLoader};
 use crate::material::Corner;
 use crate::math::{Color, Rect, Vec2};
 use crate::shaders::{SHAPE_FS, SHAPE_VS};
 
 const ATLAS_SIZE: i32 = 1024;
+const ICON_ATLAS_SIZE: i32 = 1024;
+const ICON_PAD: i32 = 1;
+const ICON_CELL: i32 = ICON_PX as i32 + ICON_PAD * 2;
+const ICON_GRID: usize = (ICON_ATLAS_SIZE / ICON_CELL) as usize;
+const ICON_CAPACITY: usize = ICON_GRID * ICON_GRID;
+
 const KIND_RRECT: u32 = 0;
 const KIND_GLYPH: u32 = 1;
 const KIND_ARC: u32 = 2;
 const KIND_LINE: u32 = 3;
+const KIND_IMAGE: u32 = 4;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -105,9 +113,27 @@ pub enum UiCmd {
         stroke: f32,
         color: Color,
     },
+    /// Full-color XDG application icon rendered from the shared GPU RGBA8 icon atlas.
+    /// Decodes asynchronously on a background worker and renders the tinted monogram
+    /// fallback seamlessly while loading or when no icon file exists.
+    Icon {
+        name: Cow<'static, str>,
+        rect: Rect,
+        corner: Corner,
+        alpha: f32,
+        fallback_color: Color,
+        fallback_initial: char,
+    },
 }
 
-/// Batched GPU shape & text renderer for Vitra's built-in shell UI.
+#[derive(Clone, Copy, Debug)]
+enum IconSlot {
+    Pending,
+    Ready([f32; 4]),
+    Missing,
+}
+
+/// Batched GPU shape, text & color icon renderer for Vitra's built-in shell UI.
 pub struct UiRenderer {
     gl: Arc<glow::Context>,
     prog: glow::Program,
@@ -116,6 +142,11 @@ pub struct UiRenderer {
     shapes_ssbo: glow::Buffer,
     shapes_cap: usize,
     atlas_tex: glow::Texture,
+    icon_atlas_tex: glow::Texture,
+    icon_loader: IconLoader,
+    icon_cache: HashMap<String, IconSlot>,
+    icon_slot_owners: Vec<Option<String>>,
+    next_icon_slot: usize,
     font: Option<Font>,
     glyph_cache: HashMap<(char, u16), CachedGlyph>,
     atlas_x: i32,
@@ -172,6 +203,28 @@ impl UiRenderer {
             );
             gl.bind_texture(glow::TEXTURE_2D, None);
 
+            let icon_atlas_tex = gl.create_texture().map_err(|e| format!("icon atlas: {e}"))?;
+            gl.bind_texture(glow::TEXTURE_2D, Some(icon_atlas_tex));
+            gl.tex_storage_2d(glow::TEXTURE_2D, 1, glow::RGBA8, ICON_ATLAS_SIZE, ICON_ATLAS_SIZE);
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
+            let zero_icons = vec![0u8; (ICON_ATLAS_SIZE * ICON_ATLAS_SIZE * 4) as usize];
+            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
+            gl.tex_sub_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                0,
+                0,
+                ICON_ATLAS_SIZE,
+                ICON_ATLAS_SIZE,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelUnpackData::Slice(Some(&zero_icons)),
+            );
+            gl.bind_texture(glow::TEXTURE_2D, None);
+
             Ok(Self {
                 gl,
                 prog,
@@ -180,6 +233,11 @@ impl UiRenderer {
                 shapes_ssbo,
                 shapes_cap: initial_cap,
                 atlas_tex,
+                icon_atlas_tex,
+                icon_loader: IconLoader::new(),
+                icon_cache: HashMap::with_capacity(128),
+                icon_slot_owners: vec![None; ICON_CAPACITY],
+                next_icon_slot: 0,
                 font,
                 glyph_cache: HashMap::with_capacity(256),
                 atlas_x: 1,
@@ -188,6 +246,79 @@ impl UiRenderer {
                 scratch: Vec::with_capacity(256),
             })
         }
+    }
+
+    /// Registers a wakeup callback (e.g. `calloop::ping`) invoked by the background
+    /// icon worker whenever a newly decoded icon is ready to upload & draw.
+    pub fn set_icon_wake_callback(&self, cb: Arc<dyn Fn() + Send + Sync>) {
+        self.icon_loader.set_wake_callback(cb);
+    }
+
+    /// Uploads any freshly decoded background icons into the GPU RGBA8 atlas.
+    /// Returns `true` if at least one icon changed state.
+    pub fn drain_ready_icons(&mut self) -> bool {
+        let mut uploaded_any = false;
+        while let Some(decoded) = self.icon_loader.try_recv() {
+            match decoded.rgba {
+                Some(rgba) if rgba.len() == (ICON_PX * ICON_PX * 4) as usize => {
+                    let uv = self.upload_icon_rgba(&decoded.name, &rgba);
+                    self.icon_cache.insert(decoded.name, IconSlot::Ready(uv));
+                    uploaded_any = true;
+                }
+                _ => {
+                    self.icon_cache.insert(decoded.name, IconSlot::Missing);
+                }
+            }
+        }
+        uploaded_any
+    }
+
+    fn upload_icon_rgba(&mut self, name: &str, rgba: &[u8]) -> [f32; 4] {
+        let slot = self.next_icon_slot % ICON_CAPACITY;
+        self.next_icon_slot = self.next_icon_slot.wrapping_add(1);
+
+        if let Some(old_name) = self.icon_slot_owners[slot].replace(name.to_owned()) {
+            if old_name != name {
+                self.icon_cache.remove(&old_name);
+            }
+        }
+
+        let col = (slot % ICON_GRID) as i32;
+        let row = (slot / ICON_GRID) as i32;
+        let x = col * ICON_CELL + ICON_PAD;
+        let y = row * ICON_CELL + ICON_PAD;
+        let px = ICON_PX as i32;
+
+        unsafe {
+            let prev_tex = self.gl.get_parameter_i32(glow::TEXTURE_BINDING_2D);
+            let prev_align = self.gl.get_parameter_i32(glow::UNPACK_ALIGNMENT);
+            self.gl.bind_texture(glow::TEXTURE_2D, Some(self.icon_atlas_tex));
+            self.gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
+            self.gl.tex_sub_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                x,
+                y,
+                px,
+                px,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelUnpackData::Slice(Some(rgba)),
+            );
+            self.gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, prev_align);
+            self.gl.bind_texture(
+                glow::TEXTURE_2D,
+                std::num::NonZeroU32::new(prev_tex as u32).map(glow::NativeTexture),
+            );
+        }
+
+        let inv = 1.0 / ICON_ATLAS_SIZE as f32;
+        [
+            x as f32 * inv,
+            y as f32 * inv,
+            (x + px) as f32 * inv,
+            (y + px) as f32 * inv,
+        ]
     }
 
     /// Measures text width in logical points at `size`.
@@ -240,6 +371,9 @@ impl UiRenderer {
         if screen_w <= 0 || screen_h <= 0 || cmds.is_empty() {
             return;
         }
+
+        // Upload any freshly decoded background icons before packing draw instances.
+        self.drain_ready_icons();
 
         self.scratch.clear();
         let clip = [0.0, 0.0, screen_w as f32, screen_h as f32];
@@ -343,6 +477,94 @@ impl UiRenderer {
                         }
                     }
                 }
+                UiCmd::Icon { name, rect, corner, alpha, fallback_color, fallback_initial } => {
+                    let size = rect.size().max(Vec2::splat(0.5));
+                    let (rad, power) = corner.resolve(size);
+                    let icon_uv = if !name.is_empty() {
+                        match self.icon_cache.get(name.as_ref()).copied() {
+                            Some(IconSlot::Ready(uv)) => Some(uv),
+                            Some(IconSlot::Pending | IconSlot::Missing) => None,
+                            None => {
+                                let owned = name.as_ref().to_owned();
+                                self.icon_cache.insert(owned.clone(), IconSlot::Pending);
+                                self.icon_loader.request(owned);
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    };
+
+                    if let Some(uv) = icon_uv {
+                        self.scratch.push(ShapeGpu {
+                            rect: [
+                                rect.min.x * ppp,
+                                rect.min.y * ppp,
+                                rect.max.x * ppp,
+                                rect.max.y * ppp,
+                            ],
+                            uv,
+                            color: [1.0, 1.0, 1.0, *alpha],
+                            color2: [1.0, 1.0, 1.0, *alpha],
+                            radius: [rad.x * ppp, rad.y * ppp],
+                            stroke: 0.0,
+                            soft: 0.0,
+                            clip,
+                            kind: KIND_IMAGE,
+                            power,
+                            _pad0: 0.0,
+                            _pad1: 0.0,
+                        });
+                    } else {
+                        // Graceful tinted monogram badge while loading or if no icon exists.
+                        let fb = fallback_color.to_array();
+                        self.scratch.push(ShapeGpu {
+                            rect: [
+                                rect.min.x * ppp,
+                                rect.min.y * ppp,
+                                rect.max.x * ppp,
+                                rect.max.y * ppp,
+                            ],
+                            uv: [0.0; 4],
+                            color: fb,
+                            color2: fb,
+                            radius: [rad.x * ppp, rad.y * ppp],
+                            stroke: 0.0,
+                            soft: 0.0,
+                            clip,
+                            kind: KIND_RRECT,
+                            power,
+                            _pad0: 0.0,
+                            _pad1: 0.0,
+                        });
+                        if self.font.is_some() {
+                            let px_size = (size.y * 0.48 * ppp).clamp(6.0, 96.0);
+                            if let Some(g) = self.ensure_glyph(*fallback_initial, px_size) {
+                                if g.width > 0.0 && g.height > 0.0 {
+                                    let center = rect.center();
+                                    let gx = (center.x * ppp - g.advance * 0.5 + g.xmin).round();
+                                    let baseline_y = (center.y * ppp + px_size * 0.34).round();
+                                    let gy = (baseline_y - g.height - g.ymin).round();
+                                    let white = [1.0, 1.0, 1.0, 0.96 * *alpha];
+                                    self.scratch.push(ShapeGpu {
+                                        rect: [gx, gy, gx + g.width, gy + g.height],
+                                        uv: g.uv,
+                                        color: white,
+                                        color2: white,
+                                        radius: [0.0; 2],
+                                        stroke: 0.0,
+                                        soft: 0.0,
+                                        clip,
+                                        kind: KIND_GLYPH,
+                                        power: 2.0,
+                                        _pad0: 0.0,
+                                        _pad1: 0.0,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -387,6 +609,8 @@ impl UiRenderer {
             gl.bind_buffer_base(glow::SHADER_STORAGE_BUFFER, 1, Some(self.shapes_ssbo));
             gl.active_texture(glow::TEXTURE0);
             gl.bind_texture(glow::TEXTURE_2D, Some(self.atlas_tex));
+            gl.active_texture(glow::TEXTURE1);
+            gl.bind_texture(glow::TEXTURE_2D, Some(self.icon_atlas_tex));
 
             match damage {
                 Some(rects) => {
@@ -406,6 +630,11 @@ impl UiRenderer {
                     gl.draw_arrays_instanced(glow::TRIANGLE_STRIP, 0, 4, self.scratch.len() as i32);
                 }
             }
+
+            // Cleanly unbind unit 1 and restore unit 0 so Smithay GL state stays spotless.
+            gl.active_texture(glow::TEXTURE1);
+            gl.bind_texture(glow::TEXTURE_2D, None);
+            gl.active_texture(glow::TEXTURE0);
         }
     }
 
@@ -487,6 +716,7 @@ impl Drop for UiRenderer {
             self.gl.delete_buffer(self.globals_ubo);
             self.gl.delete_buffer(self.shapes_ssbo);
             self.gl.delete_texture(self.atlas_tex);
+            self.gl.delete_texture(self.icon_atlas_tex);
         }
     }
 }

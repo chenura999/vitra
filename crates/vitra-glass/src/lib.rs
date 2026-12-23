@@ -4,6 +4,7 @@
 //! physics, and single-draw-call GPU UI renderer for Rust Wayland compositors.
 
 pub mod components;
+pub mod icons;
 pub mod material;
 pub mod math;
 pub mod physics;

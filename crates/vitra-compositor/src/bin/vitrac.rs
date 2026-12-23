@@ -97,6 +97,7 @@ fn build_request(args: &[&str]) -> Result<Value, String> {
         ["windows"] => Ok(json!({ "cmd": "windows" })),
         ["lock"] => Ok(json!({ "cmd": "dispatch", "action": "lock" })),
         ["perf"] => Ok(json!({ "cmd": "dispatch", "action": "perf" })),
+        ["settings"] => Ok(json!({ "cmd": "dispatch", "action": "settings" })),
         ["reload"] => Ok(json!({ "cmd": "dispatch", "action": "reload" })),
         ["dispatch", action] => Ok(json!({ "cmd": "dispatch", "action": action })),
         ["dispatch", action, rest @ ..] => {

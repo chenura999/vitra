@@ -47,12 +47,13 @@ use smithay::{
             protocol::{wl_buffer, wl_output, wl_seat, wl_surface::WlSurface},
         },
     },
-    utils::{Logical, Point, Rectangle, SERIAL_COUNTER, Serial},
+    utils::{IsAlive, Logical, Point, Rectangle, SERIAL_COUNTER, Serial},
     wayland::{
         buffer::BufferHandler,
         compositor::{
-            CompositorClientState, CompositorHandler, CompositorState, add_blocker,
-            add_pre_commit_hook, get_parent, is_sync_subsurface, with_states,
+            BufferAssignment, CompositorClientState, CompositorHandler, CompositorState,
+            SurfaceAttributes, add_blocker, add_pre_commit_hook, get_parent, is_sync_subsurface,
+            with_states,
         },
         cursor_shape::CursorShapeManagerState,
         dmabuf::{
@@ -205,6 +206,7 @@ pub struct VitraState {
     pub outputs: Vec<Output>,
     pub xwayland_display: Option<String>,
     pub ipc_socket_path: Option<PathBuf>,
+    pub ui_socket_path: Option<PathBuf>,
 
     /// Live hot-reloadable configuration (`~/.config/vitra/vitra.toml`).
     pub config: VitraConfig,
@@ -216,6 +218,9 @@ pub struct VitraState {
 
     /// Bidirectional tracking between `vitra-layout::WindowId` and Smithay `Window`.
     pub(crate) windows: HashMap<WindowId, Window>,
+    /// Tracks Wayland toplevels that have committed at least one real non-null buffer
+    /// (so an explicit null-buffer unmap removes ghost tiles cleanly!).
+    mapped_toplevels: HashSet<WindowId>,
     window_springs: HashMap<WindowId, Spring2d>,
     rules_applied: HashSet<WindowId>,
     last_configured: HashMap<WindowId, (LayoutRect, bool, bool, bool)>,
@@ -235,6 +240,9 @@ pub struct VitraState {
     pub client_pressed_buttons: HashSet<u32>,
     pub running: bool,
     pub needs_redraw: bool,
+    /// Set whenever window layout, focus, title, or workspace occupancy changes so DRM
+    /// immediately repaints focus rings & the top bar (prevents ghost focus rings on close!).
+    pub shell_dirty: bool,
     /// Active harmonized dark-theme preference exported to spawned GTK/Qt/Electron apps.
     pub prefer_dark: bool,
 
@@ -331,11 +339,13 @@ impl VitraState {
             output,
             xwayland_display: None,
             ipc_socket_path: None,
+            ui_socket_path: None,
             config,
             config_path,
             layout: WorkspaceManager::new(width.round() as i32, height.round() as i32, layout_cfg),
             shell: LiquidShell::new(width, height, initial_volume, initial_frost),
             windows: HashMap::new(),
+            mapped_toplevels: HashSet::new(),
             window_springs: HashMap::new(),
             rules_applied: HashSet::new(),
             last_configured: HashMap::new(),
@@ -352,6 +362,7 @@ impl VitraState {
             client_pressed_buttons: HashSet::new(),
             running: true,
             needs_redraw: true,
+            shell_dirty: true,
             prefer_dark: true,
             dmabuf_import_fn: None,
         }
@@ -466,6 +477,7 @@ impl VitraState {
             }
             self.space.unmap_elem(&win);
         }
+        self.mapped_toplevels.remove(&id);
         self.window_springs.remove(&id);
         self.rules_applied.remove(&id);
         self.last_configured.remove(&id);
@@ -474,6 +486,27 @@ impl VitraState {
             self.window_drag = None;
         }
         self.sync_layout();
+    }
+
+    /// Prunes any dead Wayland or unmapped X11 windows whose clients disconnected abruptly,
+    /// guaranteeing zero empty ghost tiles in `vitra-layout`!
+    pub fn prune_dead_windows(&mut self) -> bool {
+        let dead: Vec<WindowId> = self
+            .windows
+            .iter()
+            .filter_map(|(&id, win)| {
+                let alive = win.alive()
+                    && win.x11_surface().map(|x| x.is_mapped()).unwrap_or(true);
+                (!alive).then_some(id)
+            })
+            .collect();
+        if dead.is_empty() {
+            return false;
+        }
+        for id in dead {
+            self.remove_managed_window(id);
+        }
+        true
     }
 
     pub fn on_output_resized(&mut self, w: i32, h: i32) {
@@ -600,6 +633,7 @@ impl VitraState {
 
         self.cached_placements = placements;
         self.refresh_focused_title();
+        self.shell_dirty = true;
         self.needs_redraw = true;
     }
 
@@ -1084,6 +1118,9 @@ impl VitraState {
         if let Some(ipc) = &self.ipc_socket_path {
             cmd.env("VITRA_IPC_SOCK", ipc);
         }
+        if let Some(ui) = &self.ui_socket_path {
+            cmd.env("VITRA_UI_SOCK", ui);
+        }
         if let Some(d) = &self.xwayland_display {
             cmd.env("DISPLAY", d);
         } else {
@@ -1228,7 +1265,7 @@ impl CompositorHandler for VitraState {
             }
         }
 
-        // Send initial toplevel configure if not sent yet, and refresh cached title if focused.
+        // Send initial toplevel configure if not sent yet, detect null-buffer unmap, and refresh title.
         let matching = self
             .windows
             .iter()
@@ -1238,6 +1275,23 @@ impl CompositorHandler for VitraState {
                     .then(|| (id, w.clone()))
             });
         if let Some((id, window)) = matching {
+            let buffer_state = with_states(surface, |states| {
+                let mut attrs = states.cached_state.get::<SurfaceAttributes>();
+                match attrs.current().buffer {
+                    Some(BufferAssignment::NewBuffer(_)) => 1u8,
+                    Some(BufferAssignment::Removed) => 2u8,
+                    None => 0u8,
+                }
+            });
+            if buffer_state == 1 {
+                self.mapped_toplevels.insert(id);
+            } else if buffer_state == 2 && self.mapped_toplevels.contains(&id) {
+                // Client explicitly attached a null buffer to unmap/hide this window
+                // (e.g. closing to tray or dismissing a dialog) — remove tile immediately!
+                self.remove_managed_window(id);
+                return;
+            }
+
             if let Some(toplevel) = window.toplevel() {
                 let initial_configure_sent = with_states(surface, |states| {
                     states
@@ -1251,7 +1305,12 @@ impl CompositorHandler for VitraState {
                 }
             }
             if self.layout.focused_window() == Some(id) {
+                let prev_len = self.focused_title_cache.len();
+                let prev = self.focused_title_cache.clone();
                 self.refresh_focused_title();
+                if self.focused_title_cache.len() != prev_len || self.focused_title_cache != prev {
+                    self.shell_dirty = true;
+                }
             }
             self.maybe_apply_window_rules(id);
         }
@@ -1264,6 +1323,13 @@ impl CompositorHandler for VitraState {
         }
 
         self.needs_redraw = true;
+    }
+
+    fn destroyed(&mut self, surface: &WlSurface) {
+        self.blurred_surfaces.remove(&surface.id());
+        if let Some(id) = self.find_window_id_by_surface(surface) {
+            self.remove_managed_window(id);
+        }
     }
 }
 
@@ -1340,19 +1406,8 @@ impl XdgShellHandler for VitraState {
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
         self.blurred_surfaces.remove(&surface.wl_surface().id());
-        let found_id = self.find_window_id_by_surface(surface.wl_surface());
-        if let Some(id) = found_id {
-            if let Some(win) = self.windows.remove(&id) {
-                self.space.unmap_elem(&win);
-            }
-            self.window_springs.remove(&id);
-            self.rules_applied.remove(&id);
-            self.last_configured.remove(&id);
-            self.layout.remove_window(id);
-            if self.window_drag.as_ref().is_some_and(|d| d.id == id) {
-                self.window_drag = None;
-            }
-            self.sync_layout();
+        if let Some(id) = self.find_window_id_by_surface(surface.wl_surface()) {
+            self.remove_managed_window(id);
         }
     }
 

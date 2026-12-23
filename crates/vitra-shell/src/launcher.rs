@@ -23,6 +23,7 @@ pub struct AppEntry {
     pub name_lower: String,
     pub subtitle: String,
     pub exec: String,
+    pub icon: String,
     pub terminal: bool,
 }
 
@@ -374,31 +375,22 @@ impl AppLauncher {
             }
             let is_sel = row_idx == self.selected;
 
-            // Small tinted initial badge on left of each row.
-            let badge_r = Rect::from_center_size(vec2(rect.min.x + 34.0, cy), vec2(26.0, 26.0));
+            // Real XDG application icon (with seamless tinted monogram fallback while decoding).
+            let badge_r = Rect::from_center_size(vec2(rect.min.x + 34.0, cy), vec2(28.0, 28.0));
             let hue_tint = badge_color_for(&app.name);
-            base_ui.push(UiCmd::Rect {
-                rect: badge_r,
-                corner: Corner::Radius(8.0),
-                color: hue_tint.alpha((if is_sel { 0.85 } else { 0.52 }) * p),
-                color2: None,
-                gradient_dir: Vec2::ZERO,
-                stroke: 0.0,
-                soft: 0.0,
-            });
             let initial = app
                 .name
                 .chars()
                 .next()
                 .unwrap_or('A')
-                .to_ascii_uppercase()
-                .to_string();
-            base_ui.push(UiCmd::Text {
-                text: initial.into(),
-                pos: badge_r.center(),
-                size: 12.5,
-                color: Color::rgba(1.0, 1.0, 1.0, 0.96 * p),
-                align: TextAlign::Center,
+                .to_ascii_uppercase();
+            base_ui.push(UiCmd::Icon {
+                name: app.icon.clone().into(),
+                rect: badge_r,
+                corner: Corner::Radius(7.0),
+                alpha: (if is_sel { 1.0 } else { 0.92 }) * p,
+                fallback_color: hue_tint.alpha((if is_sel { 0.85 } else { 0.52 }) * p),
+                fallback_initial: initial,
             });
 
             // App Name.
@@ -497,6 +489,8 @@ pub fn scan_desktop_entries() -> Vec<AppEntry> {
     let home = std::env::var("HOME").unwrap_or_default();
     let dirs = [
         PathBuf::from(format!("{home}/.local/share/applications")),
+        PathBuf::from(format!("{home}/.local/share/flatpak/exports/share/applications")),
+        PathBuf::from("/var/lib/flatpak/exports/share/applications"),
         PathBuf::from("/usr/local/share/applications"),
         PathBuf::from("/usr/share/applications"),
     ];
@@ -529,6 +523,7 @@ fn parse_desktop_file(content: &str) -> Option<AppEntry> {
     let mut name: Option<String> = None;
     let mut generic: Option<String> = None;
     let mut exec: Option<String> = None;
+    let mut icon: Option<String> = None;
     let mut terminal = false;
     let mut is_app = false;
 
@@ -552,6 +547,7 @@ fn parse_desktop_file(content: &str) -> Option<AppEntry> {
             "Name" if name.is_none() => name = Some(v.to_string()),
             "GenericName" if generic.is_none() => generic = Some(v.to_string()),
             "Exec" if exec.is_none() => exec = Some(clean_exec(v)),
+            "Icon" if icon.is_none() => icon = Some(v.trim().to_string()),
             _ => {}
         }
     }
@@ -565,7 +561,8 @@ fn parse_desktop_file(content: &str) -> Option<AppEntry> {
         exec.split_whitespace().next().unwrap_or("").to_string()
     });
     let name_lower = name.to_ascii_lowercase();
-    Some(AppEntry { name, name_lower, subtitle, exec, terminal })
+    let icon = icon.unwrap_or_default();
+    Some(AppEntry { name, name_lower, subtitle, exec, icon, terminal })
 }
 
 /// Strips freedesktop `%u/%U/%f/%F/%i/%c/%k` placeholders from `Exec=`.
@@ -591,11 +588,13 @@ mod tests {
 Type=Application
 Name=Firefox
 GenericName=Web Browser
+Icon=firefox
 Exec=/usr/lib/firefox/firefox %u
 Terminal=false
 ";
         let app = parse_desktop_file(sample).unwrap();
         assert_eq!(app.name, "Firefox");
+        assert_eq!(app.icon, "firefox");
         assert_eq!(app.exec, "/usr/lib/firefox/firefox");
         assert!(!app.terminal);
     }

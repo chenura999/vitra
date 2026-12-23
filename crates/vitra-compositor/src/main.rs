@@ -14,6 +14,7 @@ mod ipc;
 mod runtime;
 mod screencopy;
 mod state;
+mod ui_server;
 mod wallpaper;
 mod xwayland;
 
@@ -182,7 +183,7 @@ fn run_winit(
     );
     state.init_dmabuf(backend.renderer());
 
-    let ipc_server = VitraRuntime::register_common_sources(
+    let (ipc_server, ui_server) = VitraRuntime::register_common_sources(
         &event_loop,
         socket,
         &mut display,
@@ -194,6 +195,9 @@ fn run_winit(
     )?;
     if let Some(ref srv) = ipc_server {
         state.ipc_socket_path = Some(srv.path.clone());
+    }
+    if let Some(ref srv) = ui_server {
+        state.ui_socket_path = Some(srv.path.clone());
     }
 
     if enable_xwayland {
@@ -212,6 +216,8 @@ fn run_winit(
         auth,
     )?;
     rt.ipc_server = ipc_server;
+    rt.ui_server = ui_server;
+    rt.attach_icon_wakeup(&event_loop, |a: &mut WinitApp| &mut a.rt)?;
     rt.state.exec_startup_commands();
 
     event_loop.handle().insert_source(winit_evt_loop, |event, _, app: &mut WinitApp| {

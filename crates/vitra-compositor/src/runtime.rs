@@ -9,6 +9,8 @@
 //! - Optional `xwayland-satellite` launching
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -68,17 +70,18 @@ use vitra_glass::{
 };
 use vitra_layout::Direction;
 use vitra_shell::{
-    CardPreset, FRAMETIME_SAMPLES, MediaStatus, PerfSnapshot, ShellAction, ShellSnapshot,
-    SystemStatus,
+    CardPreset, FRAMETIME_SAMPLES, MediaStatus, PerfSnapshot, SettingsState, ShellAction,
+    ShellSnapshot, SystemStatus,
 };
 
 use crate::audio::SystemBridge;
 use crate::auth::{AuthBridge, AuthResult};
-use crate::config::{create_config_inotify_fd, drain_inotify_fd, load_config};
+use crate::config::{BarSection, create_config_inotify_fd, drain_inotify_fd, load_config};
 use crate::dbus::{DbusEvent, DbusHandle, MediaCmd};
 use crate::ipc::{IpcRequest, IpcResponse, IpcServer, default_screenshot_path, handle_client_stream};
 use crate::screencopy::{PendingScreencopy, fulfill_captures};
 use crate::state::{ClientState, VitraState, WindowDrag};
+use crate::ui_server::{UiServer, register_ui_server, send_ui_event};
 use crate::wallpaper::WallpaperRenderer;
 
 /// Converts Smithay physical damage rectangles into `[x, y, w, h]` scissor rects
@@ -270,6 +273,13 @@ impl GlassOverlayElement<'_> {
                         let uy0 = (pos.y * ppp).floor() as i32 - h;
                         let ux1 = (pos.x * ppp).ceil() as i32 + w;
                         let uy1 = (pos.y * ppp).ceil() as i32 + h;
+                        dx0 < ux1 && dx1 > ux0 && dy0 < uy1 && dy1 > uy0
+                    }
+                    UiCmd::Icon { rect, .. } => {
+                        let ux0 = (rect.min.x * ppp).floor() as i32 - 2;
+                        let uy0 = (rect.min.y * ppp).floor() as i32 - 2;
+                        let ux1 = (rect.max.x * ppp).ceil() as i32 + 2;
+                        let uy1 = (rect.max.y * ppp).ceil() as i32 + 2;
                         dx0 < ux1 && dx1 > ux0 && dy0 < uy1 && dy1 > uy0
                     }
                 };
@@ -590,9 +600,12 @@ pub struct VitraRuntime {
     pub last_perf_log: Instant,
     pub output_scale: f64,
     pub ipc_server: Option<IpcServer>,
+    pub ui_server: Option<UiServer>,
+    pub ui_clients: HashMap<u64, UnixStream>,
     pub frametimes: FrametimeHistory,
     pub vrr_active: bool,
     pub last_direct_scanout: bool,
+    pub last_self_save: Option<Instant>,
 
     // DRM damage / hardware cursor / native app glass tracking + diagnostics.
     pub wallpaper_id: Id,
@@ -625,6 +638,7 @@ impl VitraRuntime {
         auth: AuthBridge,
     ) -> Result<Self, String> {
         state.shell.set_username(auth.username().to_owned());
+        state.shell.set_bar_prefs(state.config.bar.to_bar_prefs());
         let (wallpaper, mut glass, ui) = renderer
             .with_context(|gl| {
                 let wp = WallpaperRenderer::new(Arc::clone(gl), wallpaper_path)?;
@@ -661,9 +675,12 @@ impl VitraRuntime {
             last_perf_log: Instant::now(),
             output_scale: 1.0,
             ipc_server: None,
+            ui_server: None,
+            ui_clients: HashMap::new(),
             frametimes: FrametimeHistory::new(),
             vrr_active: false,
             last_direct_scanout: false,
+            last_self_save: None,
             wallpaper_id: Id::new(),
             wallpaper_commit: CommitCounter::default(),
             app_glass_id: Id::new(),
@@ -704,8 +721,8 @@ impl VitraRuntime {
     /// Registers the Wayland listening socket, Wayland client fd, `zbus` D-Bus channel,
     /// Unix IPC socket (`vitrac`), and `inotify` config hot-reload watcher on `event_loop`.
     #[allow(clippy::too_many_arguments)]
-    pub fn register_common_sources<T: 'static>(
-        event_loop: &EventLoop<'_, T>,
+    pub fn register_common_sources<'l, T: 'static>(
+        event_loop: &EventLoop<'l, T>,
         socket: ListeningSocket,
         display: &mut Display<VitraState>,
         dbus_rx: smithay::reexports::calloop::channel::Channel<DbusEvent>,
@@ -713,7 +730,7 @@ impl VitraRuntime {
         socket_name: &str,
         config_path: &Path,
         get_rt: fn(&mut T) -> &mut VitraRuntime,
-    ) -> Result<Option<IpcServer>, Box<dyn std::error::Error>> {
+    ) -> Result<(Option<IpcServer>, Option<UiServer>), Box<dyn std::error::Error>> {
         event_loop.handle().insert_source(
             Generic::new(socket, Interest::READ, TriggerMode::Level),
             move |_, socket, data: &mut T| {
@@ -824,11 +841,56 @@ impl VitraRuntime {
             }
         })?;
 
-        Ok(ipc_server)
+        // Persistent event-driven `vitra-ui` shared native Liquid Glass server.
+        let ui_server = register_ui_server(event_loop.handle(), socket_name, get_rt);
+
+        Ok((ipc_server, ui_server))
+    }
+
+    /// Connects the background XDG icon decoder thread to `event_loop` via a
+    /// zero-polling `calloop::ping` so freshly decoded app icons trigger an
+    /// immediate repaint even when the desktop is idle.
+    pub fn attach_icon_wakeup<T: 'static>(
+        &self,
+        event_loop: &EventLoop<'_, T>,
+        get_rt: fn(&mut T) -> &mut VitraRuntime,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (ping, source) = smithay::reexports::calloop::ping::make_ping()?;
+        self.ui.borrow().set_icon_wake_callback(Arc::new(move || {
+            ping.ping();
+        }));
+        event_loop.handle().insert_source(source, move |_, _, data: &mut T| {
+            let rt = get_rt(data);
+            rt.mark_shell_dirty();
+        })?;
+        Ok(())
+    }
+
+    pub fn settings_snapshot(&self) -> SettingsState {
+        let g = self.glass.borrow();
+        SettingsState {
+            theme: g.theme,
+            quality: g.quality,
+            frost: g.glass_frost,
+            app_blur: self.state.config.glass.app_blur,
+            app_blur_radius: self.state.config.glass.app_blur_radius,
+            gap_inner: self.state.config.layout.gap_inner,
+            gap_outer: self.state.config.layout.gap_outer,
+            default_ratio: self.state.config.layout.default_ratio,
+            animate_windows: self.state.config.layout.animate_windows,
+            xwayland: self.state.config.general.xwayland,
+            bar: self.state.config.bar.to_bar_prefs(),
+        }
     }
 
     /// Hot-reloads `~/.config/vitra/vitra.toml` live (layout gaps, glass quality/frost, wallpaper).
     pub fn reload_config(&mut self) {
+        if self
+            .last_self_save
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(900))
+        {
+            return;
+        }
         let cfg = load_config(&self.state.config_path);
         let new_wp = cfg.resolved_wallpaper();
         let old_wp = self.state.config.resolved_wallpaper();
@@ -851,6 +913,7 @@ impl VitraRuntime {
             }
             GlassTheme::Auto => {}
         }
+        self.state.shell.set_bar_prefs(cfg.bar.to_bar_prefs());
         self.state.apply_config(cfg);
 
         if new_wp != old_wp {
@@ -864,6 +927,7 @@ impl VitraRuntime {
         self.state.shell.push_notification(vitra_shell::IncomingNotification {
             id: 0,
             app_name: "Vitra".into(),
+            app_icon: "preferences-system".into(),
             summary: "Config Hot-Reloaded".into(),
             body: format!("{}", self.state.config_path.display()),
             timeout_ms: 2600,
@@ -904,6 +968,7 @@ impl VitraRuntime {
                     "vrr_active": self.vrr_active,
                     "direct_scanout_frames": self.total_direct_scanout_frames,
                     "blurred_apps": self.state.blurred_surfaces.len(),
+                    "hosted_ui_apps": self.state.shell.hosted_ui_count(),
                     "workspaces": ws,
                 }))
             }
@@ -976,6 +1041,11 @@ impl VitraRuntime {
                     self.state.shell.toggle_control_center();
                     self.mark_shell_dirty();
                     IpcResponse::ok_msg("toggled control center")
+                }
+                "settings" => {
+                    self.state.shell.toggle_settings();
+                    self.mark_shell_dirty();
+                    IpcResponse::ok_msg("toggled settings")
                 }
                 "perf" => {
                     self.state.shell.toggle_perf_hud();
@@ -1073,6 +1143,7 @@ impl VitraRuntime {
                 self.state.shell.push_notification(vitra_shell::IncomingNotification {
                     id: 0,
                     app_name: "vitrac".into(),
+                    app_icon: String::new(),
                     summary,
                     body,
                     timeout_ms: 4500,
@@ -1150,6 +1221,10 @@ impl VitraRuntime {
     pub fn flush_and_refresh(&mut self) {
         self.state.popups.cleanup();
         self.state.space.refresh();
+        self.state.prune_dead_windows();
+        if std::mem::take(&mut self.state.shell_dirty) {
+            self.mark_shell_dirty();
+        }
         let _ = self.display.flush_clients();
     }
 
@@ -1182,7 +1257,9 @@ impl VitraRuntime {
             ShellAction::LaunchApp { exec, terminal } => self.state.launch_app(&exec, terminal),
             ShellAction::SetVolume(v) => self.sys.set_volume(v),
             ShellAction::SetFrost(f) => {
-                self.glass.borrow_mut().glass_frost = f.clamp(0.0, 1.0);
+                let v = f.clamp(0.0, 1.0);
+                self.glass.borrow_mut().glass_frost = v;
+                self.state.config.glass.frost = v;
                 self.mark_shell_dirty();
             }
             ShellAction::CycleQuality => {
@@ -1196,6 +1273,7 @@ impl VitraRuntime {
                     };
                     g.quality
                 };
+                self.state.config.glass.quality = format!("{next_q:?}").to_ascii_lowercase();
                 info!("Glass quality -> {next_q:?}");
                 self.mark_shell_dirty();
             }
@@ -1205,18 +1283,83 @@ impl VitraRuntime {
                     g.theme = g.theme.next();
                     g.theme
                 };
-                match next_t {
-                    GlassTheme::Dark => {
-                        self.state.prefer_dark = true;
-                        self.sys.set_system_theme(true);
+                self.apply_theme_change(next_t);
+            }
+            ShellAction::SetTheme(t) => {
+                self.glass.borrow_mut().theme = t;
+                self.apply_theme_change(t);
+            }
+            ShellAction::SetAppBlur(enabled) => {
+                self.state.config.glass.app_blur = enabled;
+                self.mark_shell_dirty();
+            }
+            ShellAction::SetAppBlurRadius(radius) => {
+                self.state.config.glass.app_blur_radius = radius.clamp(0.0, 24.0);
+                self.mark_shell_dirty();
+            }
+            ShellAction::SetGapInner(g) => {
+                self.state.config.layout.gap_inner = g.clamp(0, 32);
+                self.state
+                    .layout
+                    .set_config(self.state.config.layout.to_layout_config());
+                self.state.sync_layout();
+                self.mark_shell_dirty();
+            }
+            ShellAction::SetGapOuter(g) => {
+                self.state.config.layout.gap_outer = g.clamp(0, 40);
+                self.state
+                    .layout
+                    .set_config(self.state.config.layout.to_layout_config());
+                self.state.sync_layout();
+                self.mark_shell_dirty();
+            }
+            ShellAction::SetDefaultRatio(r) => {
+                self.state.config.layout.default_ratio = r.clamp(0.3, 0.7);
+                self.state
+                    .layout
+                    .set_config(self.state.config.layout.to_layout_config());
+                self.state.sync_layout();
+                self.mark_shell_dirty();
+            }
+            ShellAction::SetAnimateWindows(anim) => {
+                self.state.config.layout.animate_windows = anim;
+                self.mark_shell_dirty();
+            }
+            ShellAction::SetBarPrefs(prefs) => {
+                self.state.config.bar = BarSection::from_bar_prefs(prefs);
+                self.state.shell.set_bar_prefs(prefs);
+                self.mark_shell_dirty();
+            }
+            ShellAction::SetXWayland(enabled) => {
+                self.state.config.general.xwayland = enabled;
+                self.mark_shell_dirty();
+            }
+            ShellAction::SaveConfig => {
+                self.last_self_save = Some(Instant::now());
+                match self.state.config.save(&self.state.config_path) {
+                    Ok(()) => {
+                        info!("Saved preferences -> {}", self.state.config_path.display());
+                        self.state.shell.push_notification(vitra_shell::IncomingNotification {
+                            id: 0,
+                            app_name: "Vitra Settings".into(),
+                            app_icon: "preferences-system".into(),
+                            summary: "Preferences Saved".into(),
+                            body: format!("{}", self.state.config_path.display()),
+                            timeout_ms: 2800,
+                        });
                     }
-                    GlassTheme::Light => {
-                        self.state.prefer_dark = false;
-                        self.sys.set_system_theme(false);
+                    Err(err) => {
+                        warn!("Failed to save config: {err}");
+                        self.state.shell.push_notification(vitra_shell::IncomingNotification {
+                            id: 0,
+                            app_name: "Vitra Settings".into(),
+                            app_icon: "dialog-error".into(),
+                            summary: "Save Failed".into(),
+                            body: err,
+                            timeout_ms: 4000,
+                        });
                     }
-                    GlassTheme::Auto => {}
                 }
-                info!("Harmonized Theme -> {}", next_t.name());
                 self.mark_shell_dirty();
             }
             ShellAction::ToggleWifi => {
@@ -1248,7 +1391,32 @@ impl VitraRuntime {
             ShellAction::ReloadConfig => {
                 self.reload_config();
             }
+            ShellAction::HostedUiEvent { surface_id, event } => {
+                send_ui_event(&mut self.ui_clients, surface_id, &event);
+                if matches!(event, vitra_ui::UiServerEvent::CloseRequested) {
+                    self.state.shell.close_hosted_ui(surface_id);
+                    self.ui_clients.remove(&surface_id);
+                }
+                self.mark_shell_dirty();
+            }
         }
+    }
+
+    fn apply_theme_change(&mut self, theme: GlassTheme) {
+        self.state.config.glass.theme = theme.name().to_ascii_lowercase();
+        match theme {
+            GlassTheme::Dark => {
+                self.state.prefer_dark = true;
+                self.sys.set_system_theme(true);
+            }
+            GlassTheme::Light => {
+                self.state.prefer_dark = false;
+                self.sys.set_system_theme(false);
+            }
+            GlassTheme::Auto => {}
+        }
+        info!("Harmonized Theme -> {}", theme.name());
+        self.mark_shell_dirty();
     }
 
     /// Unified input handler for BOTH `winit` and `libinput` (bare-metal TTY).
@@ -1413,6 +1581,31 @@ impl VitraRuntime {
                             return FilterResult::Intercept(());
                         }
 
+                        // Hosted `vitra-ui` TextInput keyboard capture when a native text field is focused.
+                        if state.shell.hosted_ui_has_text_focus() {
+                            if key_state == KeyState::Pressed {
+                                match sym {
+                                    Keysym::BackSpace => {
+                                        pending_action = state.shell.hosted_ui_key_backspace();
+                                    }
+                                    Keysym::Return => {
+                                        pending_action = state.shell.hosted_ui_key_enter();
+                                    }
+                                    _ => {
+                                        if !modifiers.ctrl && !modifiers.alt && !modifiers.logo {
+                                            if let Some(ch) = sym.key_char() {
+                                                pending_action = state.shell.hosted_ui_key_char(ch);
+                                            }
+                                        }
+                                    }
+                                }
+                                shell_touched = true;
+                                state.needs_redraw = true;
+                                state.suppressed_keys.insert(keycode);
+                            }
+                            return FilterResult::Intercept(());
+                        }
+
                         // Plain Escape dismisses Control Center, Context Menu, or Power Sheet.
                         if key_state == KeyState::Pressed
                             && sym == Keysym::Escape
@@ -1485,6 +1678,12 @@ impl VitraRuntime {
                                 }
                                 Keysym::c | Keysym::C => {
                                     state.shell.toggle_control_center();
+                                    shell_touched = true;
+                                    state.needs_redraw = true;
+                                    true
+                                }
+                                Keysym::comma => {
+                                    state.shell.toggle_settings();
                                     shell_touched = true;
                                     state.needs_redraw = true;
                                     true
@@ -1841,7 +2040,12 @@ impl VitraRuntime {
         let locked_internal = self.state.shell.is_locked();
         let locked_external = self.state.external_lock_active;
         let show_shell = is_primary && !locked_external && (!has_fullscreen || self.state.shell.has_visible_overlay());
+        if is_primary && std::mem::take(&mut self.state.shell_dirty) {
+            self.shell_dirty_for_drm = true;
+            self.glass_commit.increment();
+        }
         let perf_snap = self.perf_snapshot();
+        let settings_snap = self.settings_snapshot();
 
         // 1. Pre-compute shell snapshot ONLY when shell changed (or Perf HUD is live / first frame).
         //    Skips ALL CPU string formatting & shell rebuild work on pure hardware-cursor frames!
@@ -1884,6 +2088,7 @@ impl VitraRuntime {
                 system: system_status,
                 media: &self.media,
                 perf: perf_snap,
+                settings: settings_snap,
                 darkness,
             };
             let _ = state.shell.build_frame(&snap);
@@ -2158,6 +2363,7 @@ impl VitraRuntime {
     ) -> Result<SyncPoint, String> {
         self.frametimes.record();
         let perf_snap = self.perf_snapshot();
+        let settings_snap = self.settings_snapshot();
         let scale = Scale::from(self.output_scale);
         let logical_w = size.w as f32 / self.output_scale as f32;
         let logical_h = size.h as f32 / self.output_scale as f32;
@@ -2309,6 +2515,7 @@ impl VitraRuntime {
             system: system_status,
             media: &self.media,
             perf: perf_snap,
+            settings: settings_snap,
             darkness,
         };
         let shell_frame = state.shell.build_frame(&snap);

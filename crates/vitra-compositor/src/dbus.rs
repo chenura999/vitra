@@ -80,7 +80,7 @@ impl NotificationsService {
         &self,
         app_name: String,
         replaces_id: u32,
-        _app_icon: String,
+        app_icon: String,
         summary: String,
         body: String,
         _actions: Vec<String>,
@@ -95,6 +95,7 @@ impl NotificationsService {
         let _ = self.tx.send(DbusEvent::Notify(IncomingNotification {
             id,
             app_name: if app_name.is_empty() { "Notification".into() } else { app_name },
+            app_icon,
             summary,
             body,
             timeout_ms: expire_timeout,

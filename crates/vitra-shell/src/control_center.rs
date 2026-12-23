@@ -24,6 +24,7 @@ pub enum ControlAction {
     CycleQuality,
     CycleTheme,
     ToggleLensCard,
+    OpenSettings,
     OpenPowerDialog,
     SetVolume(f32),
     SetFrost(f32),
@@ -74,6 +75,7 @@ pub struct ControlCenter {
     lens_toggle: LiquidToggle,
     theme_btn: LiquidButton,
     quality_btn: LiquidButton,
+    settings_btn: LiquidButton,
     power_btn: LiquidButton,
     media_btns: [LiquidButton; 3],
     vol_slider: LiquidSlider,
@@ -93,6 +95,7 @@ impl ControlCenter {
             lens_toggle: LiquidToggle::new(false, 0.82).with_tint(LiquidToggle::APPLE_GREEN),
             theme_btn: LiquidButton::new(),
             quality_btn: LiquidButton::new(),
+            settings_btn: LiquidButton::new(),
             power_btn: LiquidButton::new(),
             media_btns: [LiquidButton::new(); 3],
             vol_slider: LiquidSlider::new(initial_vol, vol_r),
@@ -128,6 +131,7 @@ impl ControlCenter {
         self.open = false;
         self.theme_btn.cancel();
         self.quality_btn.cancel();
+        self.settings_btn.cancel();
         self.power_btn.cancel();
         for b in &mut self.media_btns {
             b.cancel();
@@ -174,8 +178,8 @@ impl ControlCenter {
     fn action_btn_rect(output_w: f32, col: usize) -> Rect {
         let p = Self::panel_rect(output_w, false);
         let pad = 14.0;
-        let gap = 8.0;
-        let bw = (p.width() - pad * 2.0 - gap * 2.0) / 3.0;
+        let gap = 6.0;
+        let bw = (p.width() - pad * 2.0 - gap * 3.0) / 4.0;
         Rect::from_min_size(vec2(p.min.x + pad + col as f32 * (bw + gap), p.min.y + 138.0), vec2(bw, 32.0))
     }
 
@@ -218,7 +222,8 @@ impl ControlCenter {
         if self.is_visible() {
             moving |= self.theme_btn.tick(Self::action_btn_rect(output_w, 0), self.pointer, dt);
             moving |= self.quality_btn.tick(Self::action_btn_rect(output_w, 1), self.pointer, dt);
-            moving |= self.power_btn.tick(Self::action_btn_rect(output_w, 2), self.pointer, dt);
+            moving |= self.settings_btn.tick(Self::action_btn_rect(output_w, 2), self.pointer, dt);
+            moving |= self.power_btn.tick(Self::action_btn_rect(output_w, 3), self.pointer, dt);
             for (i, b) in self.media_btns.iter_mut().enumerate() {
                 moving |= b.tick(Self::media_btn_rect(output_w, i), self.pointer, dt);
             }
@@ -248,7 +253,8 @@ impl ControlCenter {
         let mut dirty = false;
         dirty |= self.theme_btn.on_motion(pos, Self::action_btn_rect(output_w, 0));
         dirty |= self.quality_btn.on_motion(pos, Self::action_btn_rect(output_w, 1));
-        dirty |= self.power_btn.on_motion(pos, Self::action_btn_rect(output_w, 2));
+        dirty |= self.settings_btn.on_motion(pos, Self::action_btn_rect(output_w, 2));
+        dirty |= self.power_btn.on_motion(pos, Self::action_btn_rect(output_w, 3));
         for (i, b) in self.media_btns.iter_mut().enumerate() {
             dirty |= b.on_motion(pos, Self::media_btn_rect(output_w, i));
         }
@@ -294,7 +300,7 @@ impl ControlCenter {
             return (true, fval.map(ControlAction::SetFrost));
         }
 
-        // 3. Tactile LiquidButtons (Theme, Quality, Power, Media).
+        // 3. Tactile LiquidButtons (Theme, Quality, Settings, Power, Media).
         let (tc, tclick) = self.theme_btn.on_button(pressed, pos, Self::action_btn_rect(output_w, 0));
         if tc {
             return (true, tclick.then_some(ControlAction::CycleTheme));
@@ -303,7 +309,14 @@ impl ControlCenter {
         if qc {
             return (true, qclick.then_some(ControlAction::CycleQuality));
         }
-        let (pc, pclick) = self.power_btn.on_button(pressed, pos, Self::action_btn_rect(output_w, 2));
+        let (sc, sclick) = self.settings_btn.on_button(pressed, pos, Self::action_btn_rect(output_w, 2));
+        if sc {
+            if sclick {
+                self.close();
+            }
+            return (true, sclick.then_some(ControlAction::OpenSettings));
+        }
+        let (pc, pclick) = self.power_btn.on_button(pressed, pos, Self::action_btn_rect(output_w, 3));
         if pc {
             if pclick {
                 self.close();
@@ -403,34 +416,42 @@ impl ControlCenter {
             toggle.emit(track, darkness, p, base_ui, lens_glass);
         }
 
-        // Tactile LiquidButtons: Harmonized Theme + Glass Quality + Power Sheet.
-        let t_label = format!("Theme: {}", status.theme.name());
+        // Tactile LiquidButtons: Theme + Quality + Settings + Power.
         self.theme_btn.emit(
             Self::action_btn_rect(output_w, 0),
             Corner::Capsule,
-            t_label,
+            status.theme.name(),
             11.0,
             ButtonKind::Glass,
             darkness,
             p,
             base_ui,
         );
-        let q_label = format!("Qual: {}", quality_name(status.quality));
         self.quality_btn.emit(
             Self::action_btn_rect(output_w, 1),
             Corner::Capsule,
-            q_label,
+            quality_name(status.quality),
             11.0,
             ButtonKind::Glass,
+            darkness,
+            p,
+            base_ui,
+        );
+        self.settings_btn.emit(
+            Self::action_btn_rect(output_w, 2),
+            Corner::Capsule,
+            "Settings",
+            10.8,
+            ButtonKind::Prominent,
             darkness,
             p,
             base_ui,
         );
         self.power_btn.emit(
-            Self::action_btn_rect(output_w, 2),
+            Self::action_btn_rect(output_w, 3),
             Corner::Capsule,
-            "Power…",
-            11.2,
+            "Power",
+            11.0,
             ButtonKind::Tinted(Color::rgba(0.92, 0.32, 0.30, 0.56)),
             darkness,
             p,

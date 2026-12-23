@@ -21,6 +21,7 @@ const MAX_VISIBLE: usize = 4;
 pub struct IncomingNotification {
     pub id: u32,
     pub app_name: String,
+    pub app_icon: String,
     pub summary: String,
     pub body: String,
     pub timeout_ms: i32,
@@ -29,6 +30,7 @@ pub struct IncomingNotification {
 struct Toast {
     id: u32,
     app_name: String,
+    app_icon: String,
     summary: String,
     body: String,
     created: Instant,
@@ -71,6 +73,7 @@ impl NotificationCenter {
 
         if let Some(existing) = self.toasts.iter_mut().find(|t| t.id == n.id && !t.dismissing) {
             existing.app_name = n.app_name;
+            existing.app_icon = n.app_icon;
             existing.summary = n.summary;
             existing.body = n.body;
             existing.created = Instant::now();
@@ -85,6 +88,7 @@ impl NotificationCenter {
             Toast {
                 id: n.id,
                 app_name: n.app_name,
+                app_icon: n.app_icon,
                 summary: n.summary,
                 body: n.body,
                 created: Instant::now(),
@@ -127,6 +131,7 @@ impl NotificationCenter {
         self.push(IncomingNotification {
             id,
             app_name: app.into(),
+            app_icon: String::new(),
             summary: sum.into(),
             body: body.into(),
             timeout_ms: 5500,
@@ -217,31 +222,27 @@ impl NotificationCenter {
                 Color::rgba(v, v, v, a * p)
             };
 
-            // App initial badge on left.
+            // Real app icon on left (graceful tinted initial fallback if no icon exists).
             let badge_r = Rect::from_center_size(vec2(r.min.x + 28.0, r.center().y), vec2(32.0, 32.0));
             let accent = toast_accent(&t.app_name);
-            base_ui.push(UiCmd::Rect {
-                rect: badge_r,
-                corner: Corner::Radius(10.0),
-                color: accent.alpha(0.86 * p),
-                color2: Some(accent.lerp(Color::WHITE, 0.25).alpha(0.90 * p)),
-                gradient_dir: vec2(0.0, 1.0),
-                stroke: 0.0,
-                soft: 0.0,
-            });
             let initial = t
                 .app_name
                 .chars()
                 .next()
                 .unwrap_or('N')
-                .to_ascii_uppercase()
-                .to_string();
-            base_ui.push(UiCmd::Text {
-                text: initial.into(),
-                pos: badge_r.center(),
-                size: 14.0,
-                color: Color::rgba(1.0, 1.0, 1.0, 0.96 * p),
-                align: TextAlign::Center,
+                .to_ascii_uppercase();
+            let icon_key = if !t.app_icon.is_empty() {
+                t.app_icon.clone()
+            } else {
+                t.app_name.to_ascii_lowercase()
+            };
+            base_ui.push(UiCmd::Icon {
+                name: icon_key.into(),
+                rect: badge_r,
+                corner: Corner::Radius(9.0),
+                alpha: p,
+                fallback_color: accent.alpha(0.86 * p),
+                fallback_initial: initial,
             });
 
             // Summary + app name + body preview.

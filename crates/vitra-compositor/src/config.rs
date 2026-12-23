@@ -7,17 +7,19 @@ use std::ffi::CString;
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 use vitra_glass::{GlassTheme, Quality};
 use vitra_layout::LayoutConfig;
+use vitra_shell::BarPrefs;
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default)]
 pub struct VitraConfig {
     pub general: GeneralConfig,
     pub layout: LayoutSection,
     pub glass: GlassSection,
+    pub bar: BarSection,
     #[serde(default)]
     pub window_rule: Vec<WindowRule>,
 }
@@ -28,6 +30,7 @@ impl Default for VitraConfig {
             general: GeneralConfig::default(),
             layout: LayoutSection::default(),
             glass: GlassSection::default(),
+            bar: BarSection::default(),
             window_rule: vec![
                 WindowRule {
                     app_id: Some("foot".into()),
@@ -50,7 +53,7 @@ impl Default for VitraConfig {
     }
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default)]
 pub struct GeneralConfig {
     pub terminal: String,
@@ -70,7 +73,7 @@ impl Default for GeneralConfig {
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(default)]
 pub struct LayoutSection {
     pub gap_inner: i32,
@@ -107,7 +110,7 @@ impl LayoutSection {
     }
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default)]
 pub struct GlassSection {
     pub quality: String,
@@ -156,8 +159,54 @@ impl GlassSection {
     }
 }
 
+/// Customizable Top Bar visibility preferences (`[bar]` in `vitra.toml`).
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(default)]
+pub struct BarSection {
+    pub show_workspaces: bool,
+    pub show_window_title: bool,
+    pub show_clock: bool,
+    pub show_volume: bool,
+    pub show_metrics: bool,
+}
+
+impl Default for BarSection {
+    fn default() -> Self {
+        let b = BarPrefs::default();
+        Self {
+            show_workspaces: b.show_workspaces,
+            show_window_title: b.show_window_title,
+            show_clock: b.show_clock,
+            show_volume: b.show_volume,
+            show_metrics: b.show_metrics,
+        }
+    }
+}
+
+impl BarSection {
+    pub fn to_bar_prefs(self) -> BarPrefs {
+        BarPrefs {
+            show_workspaces: self.show_workspaces,
+            show_window_title: self.show_window_title,
+            show_clock: self.show_clock,
+            show_volume: self.show_volume,
+            show_metrics: self.show_metrics,
+        }
+    }
+
+    pub fn from_bar_prefs(b: BarPrefs) -> Self {
+        Self {
+            show_workspaces: b.show_workspaces,
+            show_window_title: b.show_window_title,
+            show_clock: b.show_clock,
+            show_volume: b.show_volume,
+            show_metrics: b.show_metrics,
+        }
+    }
+}
+
 /// Declarative per-window rule (`[[window_rule]]` in `vitra.toml`).
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct WindowRule {
     pub app_id: Option<String>,
     pub title: Option<String>,
@@ -218,6 +267,18 @@ impl VitraConfig {
 
     pub fn resolved_wallpaper(&self) -> Option<PathBuf> {
         self.general.wallpaper.as_deref().map(expand_tilde)
+    }
+
+    /// Saves the current live configuration cleanly to `path` (`~/.config/vitra/vitra.toml`).
+    pub fn save(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let body = toml::to_string_pretty(self).map_err(|e| format!("serialize config: {e}"))?;
+        let header = "# Vitra — Native Rust Liquid Glass Wayland Compositor Configuration\n\
+                      # Saved from Vitra Settings (hot-reloads automatically via inotify)\n\n";
+        std::fs::write(path, format!("{header}{body}"))
+            .map_err(|e| format!("write {}: {e}", path.display()))
     }
 }
 
@@ -330,6 +391,13 @@ theme = "system"
 frost = 0.5
 app_blur = true
 app_blur_radius = 10.0
+
+[bar]
+show_workspaces = true
+show_window_title = true
+show_clock = true
+show_volume = true
+show_metrics = true
 
 # Example per-window rules (case-insensitive substring match on app_id / title):
 [[window_rule]]

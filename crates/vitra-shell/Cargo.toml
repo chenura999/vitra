@@ -9,3 +9,4 @@ license.workspace = true
 libc.workspace = true
 vitra-glass = { path = "../vitra-glass" }
 vitra-layout = { path = "../vitra-layout" }
+vitra-ui = { path = "../vitra-ui" }

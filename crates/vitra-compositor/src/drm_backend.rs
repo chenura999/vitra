@@ -245,7 +245,7 @@ pub fn run(cfg: DrmConfig<'_>) -> Result<(), Box<dyn std::error::Error>> {
     state.init_dmabuf_with_node(&renderer, drm_node);
     state.init_explicit_sync(drm_fd);
 
-    let ipc_server = VitraRuntime::register_common_sources(
+    let (ipc_server, ui_server) = VitraRuntime::register_common_sources(
         &event_loop,
         socket,
         &mut display,
@@ -257,6 +257,9 @@ pub fn run(cfg: DrmConfig<'_>) -> Result<(), Box<dyn std::error::Error>> {
     )?;
     if let Some(ref srv) = ipc_server {
         state.ipc_socket_path = Some(srv.path.clone());
+    }
+    if let Some(ref srv) = ui_server {
+        state.ui_socket_path = Some(srv.path.clone());
     }
 
     if enable_xwayland {
@@ -275,6 +278,8 @@ pub fn run(cfg: DrmConfig<'_>) -> Result<(), Box<dyn std::error::Error>> {
         auth,
     )?;
     rt.ipc_server = ipc_server;
+    rt.ui_server = ui_server;
+    rt.attach_icon_wakeup(&event_loop, |a: &mut DrmApp| &mut a.rt)?;
     rt.state.exec_startup_commands();
 
     // 5. Initialize libinput on the active seat.
