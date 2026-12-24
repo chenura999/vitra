@@ -16,7 +16,10 @@ pub use components::{
     ButtonKind, LiquidButton, LiquidDialog, LiquidMenu, LiquidOsd, LiquidScrollArea,
     LiquidTextEdit, LiquidToggle, MenuEntry, PressEffect, PressFrame,
 };
-pub use material::{Corner, Glass, GlassShape, GlassTheme, Material, Quality};
+pub use material::{
+    AnimationStyle, Corner, Glass, GlassShape, GlassTheme, Material, Quality, active_accent,
+    active_animation_style, active_corner_radius, concentric_radius, set_active_theme_tokens,
+};
 pub use math::{Color, Rect, Vec2, lerp, smoothstep, vec2};
 pub use physics::{
     LiquidThumb, POINTS_PRECISION, Spring, Spring2d, SpringRect, ThumbFlex, ThumbFrame, Tuning,

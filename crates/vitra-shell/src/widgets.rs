@@ -290,9 +290,10 @@ impl LiquidSegmented {
             } else {
                 0.44
             };
-            // Labels inside the lifted glass droplet gently magnify & tint accent blue/white!
+            // Labels inside the lifted glass droplet gently magnify & tint with synchronized accent!
             let label_size = 12.5 * (1.0 + 0.14 * lift * inside);
-            let label_col = ink(base_alpha).lerp(Color::rgba(0.55, 0.85, 1.0, 1.0), inside * lift * 0.55);
+            let acc = vitra_glass::active_accent();
+            let label_col = ink(base_alpha).lerp(acc.lerp(Color::WHITE, 0.35), inside * lift * 0.65);
 
             base_ui.push(UiCmd::Text {
                 text: std::borrow::Cow::Borrowed(labels.get(i).copied().unwrap_or("?")),
@@ -496,11 +497,12 @@ impl LiquidSlider {
         // Accent filled track (visible and refracted right through the clear lens while dragging!).
         let fill_max_x = px.clamp(track.min.x + track_h, track.max.x);
         let fill = Rect::from_min_max(track.min, vec2(fill_max_x, track.max.y));
+        let acc = vitra_glass::active_accent();
         base_ui.push(UiCmd::Rect {
             rect: fill,
             corner: Corner::Capsule,
-            color: Color::rgba(0.28, 0.68, 1.0, 0.95),
-            color2: Some(Color::rgba(0.45, 0.86, 1.0, 0.98)),
+            color: acc.alpha(0.95),
+            color2: Some(acc.lerp(Color::WHITE, 0.28).alpha(0.98)),
             gradient_dir: vec2(1.0, 0.0),
             stroke: 0.0,
             soft: 0.0,

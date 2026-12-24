@@ -14,8 +14,8 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use vitra_glass::{
-    ButtonKind, Color, Corner, Glass, GlassTheme, LiquidButton, LiquidScrollArea, LiquidToggle,
-    Material, Quality, Rect, Spring, TextAlign, Tuning, UiCmd, Vec2, lerp, vec2,
+    AnimationStyle, ButtonKind, Color, Corner, Glass, GlassTheme, LiquidButton, LiquidScrollArea,
+    LiquidToggle, Material, Quality, Rect, Spring, TextAlign, UiCmd, Vec2, lerp, vec2,
 };
 
 use crate::control_center::SystemStatus;
@@ -57,6 +57,7 @@ pub struct SettingsState {
     pub app_blur: bool,
     pub app_blur_radius: f32,
     pub auto_theme_from_wallpaper: bool,
+    pub animation_style: AnimationStyle,
     pub active_wallpaper: Option<String>,
     pub wallpaper_dir: Option<String>,
     pub gap_inner: i32,
@@ -87,6 +88,7 @@ impl Default for SettingsState {
             app_blur: true,
             app_blur_radius: 10.0,
             auto_theme_from_wallpaper: false,
+            animation_style: AnimationStyle::Bloom,
             active_wallpaper: None,
             wallpaper_dir: None,
             gap_inner: 10,
@@ -119,6 +121,7 @@ pub enum SettingsAction {
     SetAppBlur(bool),
     SetAppBlurRadius(f32),
     SetAutoThemeFromWallpaper(bool),
+    SetAnimationStyle(AnimationStyle),
     SetWallpaper(Option<String>),
     SetGapInner(i32),
     SetGapOuter(i32),
@@ -192,6 +195,7 @@ pub struct LiquidSettings {
     // Reusable native vitra-glass controls.
     close_btn: LiquidButton,
     theme_btns: [LiquidButton; 3],
+    anim_style_btns: [LiquidButton; 4],
     quality_btn: LiquidButton,
     wp_refresh_btn: LiquidButton,
     idle_lock_btn: LiquidButton,
@@ -244,6 +248,7 @@ impl LiquidSettings {
             wp_scroll: LiquidScrollArea::new(),
             close_btn: LiquidButton::new(),
             theme_btns: [LiquidButton::new(); 3],
+            anim_style_btns: [LiquidButton::new(); 4],
             quality_btn: LiquidButton::new(),
             wp_refresh_btn: LiquidButton::new(),
             idle_lock_btn: LiquidButton::new(),
@@ -341,6 +346,9 @@ impl LiquidSettings {
         self.wp_refresh_btn.cancel();
         self.save_btn.cancel();
         for b in &mut self.theme_btns {
+            b.cancel();
+        }
+        for b in &mut self.anim_style_btns {
             b.cancel();
         }
     }
@@ -471,6 +479,17 @@ impl LiquidSettings {
         Rect::from_min_size(vec2(start + idx as f32 * 70.0, row.center().y - 13.0), vec2(64.0, 26.0))
     }
 
+    fn anim_style_btn_rect(row: Rect, idx: usize) -> Rect {
+        let bw = 64.0;
+        let gap = 6.0;
+        let total = 4.0 * bw + 3.0 * gap;
+        let start = row.max.x - total - 10.0;
+        Rect::from_min_size(
+            vec2(start + idx as f32 * (bw + gap), row.center().y - 13.0),
+            vec2(bw, 26.0),
+        )
+    }
+
     fn quality_btn_rect(row: Rect) -> Rect {
         Rect::from_min_size(vec2(row.max.x - 112.0, row.center().y - 13.0), vec2(102.0, 26.0))
     }
@@ -533,10 +552,7 @@ impl LiquidSettings {
     }
 
     pub fn tick(&mut self, ow: f32, oh: f32, dt: f32) -> bool {
-        let mut m = false;
-        let target = if self.open { 1.0 } else { 0.0 };
-        let tune = if self.open { Tuning::new(0.26, 0.84) } else { Tuning::SNAP };
-        m |= self.presence.step(target, tune, dt);
+        let mut m = vitra_glass::active_animation_style().step_presence(&mut self.presence, self.open, dt);
         if !self.is_visible() {
             return m;
         }
@@ -556,6 +572,10 @@ impl LiquidSettings {
                 m |= self.corner_slider.tick(Self::slider_in_row(Self::row_rect(c, 3)), dt);
                 m |= self.cursor_slider.tick(Self::slider_in_row(Self::row_rect(c, 4)), dt);
                 m |= self.app_blur_toggle.tick(dt);
+                let r6 = Self::row_rect(c, 6);
+                for (i, b) in self.anim_style_btns.iter_mut().enumerate() {
+                    m |= b.tick(Self::anim_style_btn_rect(r6, i), self.pointer, dt);
+                }
             }
             SettingsTab::Wallpaper => {
                 m |= self.auto_wp_theme_toggle.tick(dt);
@@ -642,6 +662,10 @@ impl LiquidSettings {
                 }
                 if self.app_blur_toggle.on_motion(pos, Self::toggle_in_row(Self::row_rect(c, 5), &self.app_blur_toggle)) {
                     return (true, None);
+                }
+                let r6 = Self::row_rect(c, 6);
+                for (i, b) in self.anim_style_btns.iter_mut().enumerate() {
+                    dirty |= b.on_motion(pos, Self::anim_style_btn_rect(r6, i));
                 }
             }
             SettingsTab::Wallpaper => {
@@ -816,6 +840,18 @@ impl LiquidSettings {
                 let (bc, bv) = self.app_blur_toggle.on_button(pressed, pos, r5);
                 if bc {
                     return (true, bv.map(SettingsAction::SetAppBlur));
+                }
+                let r6 = Self::row_rect(c, 6);
+                for (i, (b, style)) in self
+                    .anim_style_btns
+                    .iter_mut()
+                    .zip(AnimationStyle::ALL)
+                    .enumerate()
+                {
+                    let (cons, click) = b.on_button(pressed, pos, Self::anim_style_btn_rect(r6, i));
+                    if cons {
+                        return (true, click.then_some(SettingsAction::SetAnimationStyle(style)));
+                    }
                 }
             }
             SettingsTab::Wallpaper => {
@@ -1018,11 +1054,17 @@ impl LiquidSettings {
         }
 
         let base_r = Self::panel_rect(ow, oh);
-        let scale = lerp(0.94, 1.0, p);
+        let scale = vitra_glass::active_animation_style().overlay_scale(p);
         let rect = base_r.scale_from_center(scale, scale);
 
+        let panel_r = vitra_glass::active_corner_radius().clamp(8.0, 28.0);
+        let sb_r = vitra_glass::concentric_radius(panel_r, 8.0, 6.0);
+        let tab_r = vitra_glass::concentric_radius(sb_r, 6.0, 6.0);
+        let row_r = vitra_glass::concentric_radius(panel_r, 12.0, 6.0);
+        let acc = vitra_glass::active_accent();
+
         base_glass.push(
-            Glass::new(rect, Corner::Radius(24.0), Material::THICK)
+            Glass::new(rect, Corner::Radius(panel_r), Material::THICK)
                 .id(SETTINGS_GLASS_ID)
                 .presence(p),
         );
@@ -1037,7 +1079,7 @@ impl LiquidSettings {
         let sb = Self::sidebar_rect(base_r);
         base_ui.push(UiCmd::Rect {
             rect: sb,
-            corner: Corner::Radius(16.0),
+            corner: Corner::Radius(sb_r),
             color: Color::rgba(1.0, 1.0, 1.0, lerp(0.24, 0.06, darkness) * p),
             color2: None,
             gradient_dir: Vec2::ZERO,
@@ -1058,13 +1100,13 @@ impl LiquidSettings {
             let is_hov = self.hovered_tab == Some(idx);
             if is_sel || is_hov {
                 let col = if is_sel {
-                    Color::rgba(0.14, 0.54, 1.0, lerp(0.82, 0.72, darkness) * p)
+                    acc.alpha(lerp(0.86, 0.78, darkness) * p)
                 } else {
                     Color::rgba(1.0, 1.0, 1.0, lerp(0.36, 0.12, darkness) * p)
                 };
                 base_ui.push(UiCmd::Rect {
                     rect: tr,
-                    corner: Corner::Radius(10.0),
+                    corner: Corner::Radius(tab_r),
                     color: col,
                     color2: None,
                     gradient_dir: Vec2::ZERO,
@@ -1114,7 +1156,7 @@ impl LiquidSettings {
         let draw_row_bg = |row: Rect, label: &'static str, base_ui: &mut Vec<UiCmd>| {
             base_ui.push(UiCmd::Rect {
                 rect: row,
-                corner: Corner::Radius(12.0),
+                corner: Corner::Radius(row_r),
                 color: row_fill,
                 color2: None,
                 gradient_dir: Vec2::ZERO,
@@ -1208,6 +1250,26 @@ impl LiquidSettings {
                     base_ui,
                     lens_glass,
                 );
+
+                let r6 = Self::row_rect(c, 6);
+                draw_row_bg(r6, "Animation Style", base_ui);
+                for (i, style) in AnimationStyle::ALL.into_iter().enumerate() {
+                    let kind = if st.animation_style == style {
+                        ButtonKind::Prominent
+                    } else {
+                        ButtonKind::Glass
+                    };
+                    self.anim_style_btns[i].emit(
+                        Self::anim_style_btn_rect(r6, i),
+                        Corner::Capsule,
+                        style.name(),
+                        10.8,
+                        kind,
+                        darkness,
+                        p,
+                        base_ui,
+                    );
+                }
             }
             SettingsTab::Wallpaper => {
                 let r0 = Self::row_rect(c, 0);
@@ -1260,9 +1322,9 @@ impl LiquidSettings {
                     // Card backing.
                     base_ui.push(UiCmd::Rect {
                         rect: card.expand(2.0),
-                        corner: Corner::Radius(12.0),
+                        corner: Corner::Radius(row_r),
                         color: if is_active {
-                            Color::rgba(0.18, 0.56, 1.0, lerp(0.28, 0.24, darkness) * p)
+                            acc.alpha(lerp(0.30, 0.26, darkness) * p)
                         } else if is_hov {
                             Color::rgba(1.0, 1.0, 1.0, lerp(0.32, 0.12, darkness) * p)
                         } else {
@@ -1298,12 +1360,12 @@ impl LiquidSettings {
                         });
                     }
 
-                    // Active selection blue glass ring.
+                    // Active selection accent glass ring.
                     if is_active {
                         base_ui.push(UiCmd::Rect {
                             rect: thumb_r.expand(1.5),
-                            corner: Corner::Radius(10.0),
-                            color: Color::rgba(0.24, 0.62, 1.0, 0.95 * p),
+                            corner: Corner::Radius(vitra_glass::concentric_radius(row_r, 2.0, 5.0)),
+                            color: acc.alpha(0.95 * p),
                             color2: None,
                             gradient_dir: Vec2::ZERO,
                             stroke: 2.2,

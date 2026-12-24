@@ -211,8 +211,9 @@ impl NotificationCenter {
             let scale = lerp(0.92, 1.0, p);
             let r = raw_r.scale_from_center(scale, scale);
 
+            let toast_r = vitra_glass::active_corner_radius().clamp(8.0, 24.0);
             base_glass.push(
-                Glass::new(r, Corner::Radius(20.0), Material::THICK)
+                Glass::new(r, Corner::Radius(toast_r), Material::THICK)
                     .id(NOTIF_BASE_GLASS_ID + slot as u64)
                     .presence(p),
             );

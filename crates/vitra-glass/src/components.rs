@@ -259,7 +259,8 @@ impl LiquidButton {
                 (Color::rgba(1.0, 1.0, 1.0, a), Color::rgba(v, v, v, 0.95 * alpha))
             }
             ButtonKind::Prominent => {
-                let c = Color::rgba(0.10, 0.52, 1.0, (0.78 + 0.14 * hov + 0.08 * prs).min(1.0) * alpha);
+                let acc = crate::material::active_accent();
+                let c = acc.alpha((0.82 + 0.12 * hov + 0.06 * prs).min(1.0) * alpha);
                 (c, Color::rgba(1.0, 1.0, 1.0, 0.98 * alpha))
             }
             ButtonKind::Tinted(t) => {
@@ -488,12 +489,17 @@ impl LiquidToggle {
             stroke: 0.0,
             soft: 0.0,
         });
-        // On-state smooth color crossfade.
+        // On-state smooth color crossfade (uses live synchronized desktop accent for standard toggles!).
         if t > 0.01 {
+            let track_col = if self.tint == Self::APPLE_BLUE {
+                crate::material::active_accent()
+            } else {
+                self.tint
+            };
             base_ui.push(UiCmd::Rect {
                 rect: track_rect,
                 corner: Corner::Capsule,
-                color: self.tint.alpha(t * 0.92 * alpha),
+                color: track_col.alpha(t * 0.92 * alpha),
                 color2: None,
                 gradient_dir: Vec2::ZERO,
                 stroke: 0.0,

@@ -494,27 +494,44 @@ impl RenderElement<GlowRenderer> for AppGlassElement<'_> {
             let guard = GlStateGuard::capture(Arc::clone(gl));
             let draw_fbo = guard.draw_fbo();
             let read_fbo = guard.read_fbo();
-            let clean_src = self
-                .wallpaper
-                .borrow_mut()
-                .clean_backdrop_fbo(self.size.w, self.size.h, draw_fbo);
-            let (capture_fbo, capture_y_down) = match clean_src {
-                Some(fbo) => (Some(fbo), true),
-                None => (draw_fbo, self.y_down_fbo),
+            let (clean_src, backdrop_gen) = {
+                let mut wp = self.wallpaper.borrow_mut();
+                let fbo = wp.clean_backdrop_fbo(self.size.w, self.size.h, draw_fbo);
+                (fbo, wp.backdrop_generation())
             };
-            if let Err(err) = self.glass.borrow_mut().render_from_source_damaged_unchecked(
-                self.size.w,
-                self.size.h,
-                self.scale,
-                self.elapsed,
-                capture_y_down,
-                self.y_down_fbo,
-                capture_fbo,
-                draw_fbo,
-                read_fbo,
-                self.panels,
-                Some(&rects[..count]),
-            ) {
+            let res = match clean_src {
+                Some(fbo) => self
+                    .glass
+                    .borrow_mut()
+                    .render_over_static_backdrop_damaged_unchecked(
+                        self.size.w,
+                        self.size.h,
+                        self.scale,
+                        self.elapsed,
+                        backdrop_gen,
+                        true,
+                        self.y_down_fbo,
+                        Some(fbo),
+                        draw_fbo,
+                        read_fbo,
+                        self.panels,
+                        Some(&rects[..count]),
+                    ),
+                None => self.glass.borrow_mut().render_from_source_damaged_unchecked(
+                    self.size.w,
+                    self.size.h,
+                    self.scale,
+                    self.elapsed,
+                    self.y_down_fbo,
+                    self.y_down_fbo,
+                    draw_fbo,
+                    draw_fbo,
+                    read_fbo,
+                    self.panels,
+                    Some(&rects[..count]),
+                ),
+            };
+            if let Err(err) = res {
                 error!("vitra-glass app backdrop error: {err}");
             }
         })
@@ -566,16 +583,21 @@ void main() {
     vec2 p = vec2(gl_FragCoord.x, mix(u_screen_h - gl_FragCoord.y, gl_FragCoord.y, u_y_down));
     vec2 center = (u_win_rect.xy + u_win_rect.zw) * 0.5;
     vec2 half_ext = max((u_win_rect.zw - u_win_rect.xy) * 0.5, vec2(1.0));
-    float r = clamp(u_radius, 0.0, min(half_ext.x, half_ext.y));
+    float half_min = min(half_ext.x, half_ext.y);
+    float r = clamp(u_radius, 0.0, half_min);
     if (r > 0.5) {
-        vec2 q = abs(p - center) - (half_ext - vec2(r));
+        // Exact same continuous superellipse curve as `vitra-glass::Corner::Radius(r)`:
+        // want = r * 1.35, power = lerp(2.0, 2.83, k) so windows, AppGlass, and shell match 1:1!
+        float want = r * 1.35;
+        float k = clamp(max(half_min - r, 0.0) / max(want - r, 0.01), 0.0, 1.0);
+        float rr = max(mix(min(r, half_min), want, k), 0.01);
+        float power = mix(2.0, 2.83, k);
+        vec2 q = abs(p - center) - (half_ext - vec2(rr));
         if (q.x > 0.0 && q.y > 0.0) {
-            vec2 u = q / r;
-            // True continuous macOS-style n = 4 superellipse (squircle) corner curve.
-            vec2 u2 = u * u;
-            vec2 u4 = u2 * u2;
-            float l = pow(u4.x + u4.y, 0.25);
-            vec2 g = (u2 * u) * pow(max(l, 1e-5), -3.0) / r;
+            vec2 u = max(q / rr, vec2(1e-5));
+            float lp = pow(u.x, power) + pow(u.y, power);
+            float l = pow(lp, 1.0 / power);
+            vec2 g = pow(u, vec2(power - 1.0)) * pow(max(l, 1e-5), 1.0 - power) / rr;
             float d = (l - 1.0) / max(length(g), 1e-5);
             float cov = smoothstep(0.75, -0.75, d);
             if (cov <= 0.001) {
@@ -868,6 +890,14 @@ impl VitraRuntime {
             GlassTheme::Light => false,
             GlassTheme::Auto => sys.prefer_dark(),
         };
+        state.accent = if state.config.glass.auto_theme_from_wallpaper {
+            wallpaper.accent_color(state.prefer_dark)
+        } else if state.prefer_dark {
+            crate::wallpaper::WallpaperPalette::DEFAULT_ACCENT_DARK
+        } else {
+            crate::wallpaper::WallpaperPalette::DEFAULT_ACCENT_LIGHT
+        };
+        state.sync_terminal_theme();
         if glass.theme != GlassTheme::Auto {
             sys.set_system_theme(state.prefer_dark);
         }
@@ -1065,11 +1095,10 @@ impl VitraRuntime {
         Ok((ipc_server, ui_server))
     }
 
-    /// Connects the background XDG icon decoder thread to `event_loop` via a
-    /// zero-polling `calloop::ping` so freshly decoded app icons trigger an
-    /// immediate repaint even when the desktop is idle.
+    /// Connects the background XDG icon decoder thread AND built-in Clipboard History channel
+    /// to `event_loop` with zero polling.
     pub fn attach_icon_wakeup<T: 'static>(
-        &self,
+        &mut self,
         event_loop: &EventLoop<'_, T>,
         get_rt: fn(&mut T) -> &mut VitraRuntime,
     ) -> Result<(), Box<dyn std::error::Error>> {
@@ -1080,6 +1109,18 @@ impl VitraRuntime {
         event_loop.handle().insert_source(source, move |_, _, data: &mut T| {
             let rt = get_rt(data);
             rt.mark_shell_dirty();
+        })?;
+
+        let (clip_tx, clip_rx) = smithay::reexports::calloop::channel::channel::<String>();
+        self.state.clipboard_tx = Some(clip_tx);
+        event_loop.handle().insert_source(clip_rx, move |evt, _, data: &mut T| {
+            if let ChannelEvent::Msg(text) = evt {
+                let rt = get_rt(data);
+                rt.state.shell.push_clipboard_entry(text);
+                if rt.state.shell.is_clipboard_open() {
+                    rt.mark_shell_dirty();
+                }
+            }
         })?;
         Ok(())
     }
@@ -1095,6 +1136,7 @@ impl VitraRuntime {
             app_blur: self.state.config.glass.app_blur,
             app_blur_radius: self.state.config.glass.app_blur_radius,
             auto_theme_from_wallpaper: self.state.config.glass.auto_theme_from_wallpaper,
+            animation_style: self.state.config.glass.parsed_animation_style(),
             active_wallpaper: self.state.config.general.wallpaper.clone(),
             wallpaper_dir: self.state.config.general.wallpaper_dir.clone(),
             gap_inner: self.state.config.layout.gap_inner,
@@ -1115,18 +1157,32 @@ impl VitraRuntime {
         }
     }
 
-    /// Applies harmonized Dark/Light theme from the active wallpaper's luminance when enabled.
-    fn sync_theme_from_wallpaper(&mut self) {
-        if !self.state.config.glass.auto_theme_from_wallpaper {
-            return;
-        }
-        let target = if self.wallpaper.borrow().prefers_dark_theme() {
-            GlassTheme::Dark
+    /// Computes the synchronized desktop accent color (wallpaper chromatic harmony when
+    /// `auto_theme_from_wallpaper` is ON, crisp Vitra cyan-blue otherwise).
+    fn compute_active_accent(&self) -> Color {
+        if self.state.config.glass.auto_theme_from_wallpaper {
+            self.wallpaper.borrow().accent_color(self.state.prefer_dark)
+        } else if self.state.prefer_dark {
+            crate::wallpaper::WallpaperPalette::DEFAULT_ACCENT_DARK
         } else {
-            GlassTheme::Light
-        };
-        self.glass.borrow_mut().theme = target;
-        self.apply_theme_change(target);
+            crate::wallpaper::WallpaperPalette::DEFAULT_ACCENT_LIGHT
+        }
+    }
+
+    /// Applies harmonized Dark/Light theme + chromatic accent from the active wallpaper when enabled.
+    fn sync_theme_from_wallpaper(&mut self) {
+        if self.state.config.glass.auto_theme_from_wallpaper {
+            let target = if self.wallpaper.borrow().prefers_dark_theme() {
+                GlassTheme::Dark
+            } else {
+                GlassTheme::Light
+            };
+            self.glass.borrow_mut().theme = target;
+            self.apply_theme_change(target);
+        } else {
+            self.state.accent = self.compute_active_accent();
+            self.state.sync_terminal_theme();
+        }
     }
 
     /// Hot-reloads `~/.config/vitra/vitra.toml` live (layout gaps, glass quality/frost, wallpaper).
@@ -1230,6 +1286,13 @@ impl VitraRuntime {
                     "direct_scanout_frames": self.total_direct_scanout_frames,
                     "blurred_apps": self.state.blurred_surfaces.len(),
                     "hosted_ui_apps": self.state.shell.hosted_ui_count(),
+                    "clipboard_entries": self.state.shell.clipboard_count(),
+                    "accent": format!(
+                        "#{:02x}{:02x}{:02x}",
+                        (self.state.accent.r * 255.0).round() as u8,
+                        (self.state.accent.g * 255.0).round() as u8,
+                        (self.state.accent.b * 255.0).round() as u8,
+                    ),
                     "night_light": self.state.config.display.night_light,
                     "night_light_temp": self.state.config.display.night_light_temp.clamp(2700, 6500),
                     "workspaces": ws,
@@ -1299,6 +1362,16 @@ impl VitraRuntime {
                     self.state.shell.toggle_launcher();
                     self.mark_shell_dirty();
                     IpcResponse::ok_msg("toggled launcher")
+                }
+                "island" => {
+                    self.state.shell.toggle_island();
+                    self.mark_shell_dirty();
+                    IpcResponse::ok_msg("toggled dynamic island")
+                }
+                "clipboard" => {
+                    self.state.shell.toggle_clipboard();
+                    self.mark_shell_dirty();
+                    IpcResponse::ok_msg("toggled clipboard history")
                 }
                 "control_center" => {
                     self.state.shell.toggle_control_center();
@@ -1563,7 +1636,15 @@ impl VitraRuntime {
         }
         let dt = self.last_tick.elapsed().as_secs_f32();
         self.last_tick = Instant::now();
-        let shell_anim = self.state.shell.tick(logical_w, logical_h, self.media.active, dt);
+        let has_title = !self.state.focused_title_cache.is_empty();
+        let shell_anim = self.state.shell.tick(
+            logical_w,
+            logical_h,
+            self.media.active,
+            self.media.playing,
+            has_title,
+            dt,
+        );
         if shell_anim {
             self.mark_shell_dirty();
         }
@@ -1667,9 +1748,12 @@ impl VitraRuntime {
             }
             ShellAction::SetAutoThemeFromWallpaper(enabled) => {
                 self.state.config.glass.auto_theme_from_wallpaper = enabled;
-                if enabled {
-                    self.sync_theme_from_wallpaper();
-                }
+                self.sync_theme_from_wallpaper();
+                self.mark_shell_dirty();
+            }
+            ShellAction::SetAnimationStyle(style) => {
+                self.state.config.glass.animation_style = style.name().to_ascii_lowercase();
+                info!("Animation style -> {}", style.name());
                 self.mark_shell_dirty();
             }
             ShellAction::SetWallpaper(path) => {
@@ -1831,6 +1915,10 @@ impl VitraRuntime {
             ShellAction::ReloadConfig => {
                 self.reload_config();
             }
+            ShellAction::CopyClipboard(text) => {
+                self.state.set_compositor_clipboard(text);
+                self.mark_shell_dirty();
+            }
             ShellAction::HostedUiEvent { surface_id, event } => {
                 send_ui_event(&mut self.ui_clients, surface_id, &event);
                 if matches!(event, vitra_ui::UiServerEvent::CloseRequested) {
@@ -1855,6 +1943,8 @@ impl VitraRuntime {
             }
             GlassTheme::Auto => {}
         }
+        self.state.accent = self.compute_active_accent();
+        self.state.sync_terminal_theme();
         info!("Harmonized Theme -> {}", theme.name());
         self.mark_shell_dirty();
     }
@@ -2019,6 +2109,32 @@ impl VitraRuntime {
                                             }
                                         }
                                     }
+                                }
+                                shell_touched = true;
+                                state.needs_redraw = true;
+                                state.suppressed_keys.insert(keycode);
+                            }
+                            return FilterResult::Intercept(());
+                        }
+
+                        // Built-in Liquid Glass Clipboard History keyboard navigation (`Mod + Shift + V`).
+                        if state.shell.is_clipboard_open() {
+                            if key_state == KeyState::Pressed {
+                                match sym {
+                                    Keysym::Escape => {
+                                        state.shell.close_overlays();
+                                    }
+                                    Keysym::Return => {
+                                        pending_action = state.shell.clipboard_activate();
+                                    }
+                                    Keysym::Up | Keysym::k | Keysym::K => state.shell.clipboard_move(-1),
+                                    Keysym::Down | Keysym::Tab | Keysym::j | Keysym::J => {
+                                        state.shell.clipboard_move(1);
+                                    }
+                                    Keysym::Delete | Keysym::BackSpace if modifiers.ctrl => {
+                                        state.shell.clipboard_clear();
+                                    }
+                                    _ => {}
                                 }
                                 shell_touched = true;
                                 state.needs_redraw = true;
@@ -2194,6 +2310,12 @@ impl VitraRuntime {
                                     state.needs_redraw = true;
                                     true
                                 }
+                                Keysym::i | Keysym::I => {
+                                    state.shell.toggle_island();
+                                    shell_touched = true;
+                                    state.needs_redraw = true;
+                                    true
+                                }
                                 Keysym::comma => {
                                     state.shell.toggle_settings();
                                     shell_touched = true;
@@ -2218,6 +2340,12 @@ impl VitraRuntime {
                                 Keysym::q | Keysym::Q => {
                                     state.close_focused_window();
                                     shell_touched = true;
+                                    true
+                                }
+                                Keysym::v | Keysym::V if modifiers.shift => {
+                                    state.shell.toggle_clipboard();
+                                    shell_touched = true;
+                                    state.needs_redraw = true;
                                     true
                                 }
                                 Keysym::v | Keysym::V | Keysym::w | Keysym::W => {
@@ -2657,6 +2785,7 @@ impl VitraRuntime {
                 vec2(pos.x as f32, pos.y as f32),
                 logical_w as f32,
                 logical_h as f32,
+                self.media.active,
             );
             if shell_dirty {
                 self.mark_shell_dirty();
@@ -2760,6 +2889,7 @@ impl VitraRuntime {
                 perf: perf_snap,
                 settings: settings_snap,
                 darkness,
+                accent: state.accent,
             };
             let _ = state.shell.build_frame(&snap);
         }
@@ -3154,20 +3284,45 @@ impl VitraRuntime {
                 let guard = GlStateGuard::capture(Arc::clone(gl));
                 let draw_fbo = guard.draw_fbo();
                 let read_fbo = guard.read_fbo();
-                self.wallpaper
-                    .borrow_mut()
-                    .draw_unchecked(size.w, size.h, y_down_fbo, draw_fbo, None);
+                let mut wp = self.wallpaper.borrow_mut();
+                wp.draw_unchecked(size.w, size.h, y_down_fbo, draw_fbo, None);
                 if !self.app_glass_buf.is_empty() {
-                    let _ = self.glass.borrow_mut().render_over_framebuffer_unchecked(
-                        size.w,
-                        size.h,
-                        self.output_scale as f32,
-                        elapsed,
-                        y_down_fbo,
-                        draw_fbo,
-                        read_fbo,
-                        &self.app_glass_buf,
-                    );
+                    let clean_src = wp.clean_backdrop_fbo(size.w, size.h, draw_fbo);
+                    let backdrop_gen = wp.backdrop_generation();
+                    drop(wp);
+                    match clean_src {
+                        Some(fbo) => {
+                            let _ = self
+                                .glass
+                                .borrow_mut()
+                                .render_over_static_backdrop_damaged_unchecked(
+                                    size.w,
+                                    size.h,
+                                    self.output_scale as f32,
+                                    elapsed,
+                                    backdrop_gen,
+                                    true,
+                                    y_down_fbo,
+                                    Some(fbo),
+                                    draw_fbo,
+                                    read_fbo,
+                                    &self.app_glass_buf,
+                                    None,
+                                );
+                        }
+                        None => {
+                            let _ = self.glass.borrow_mut().render_over_framebuffer_unchecked(
+                                size.w,
+                                size.h,
+                                self.output_scale as f32,
+                                elapsed,
+                                y_down_fbo,
+                                draw_fbo,
+                                read_fbo,
+                                &self.app_glass_buf,
+                            );
+                        }
+                    }
                 }
             });
         }
@@ -3244,6 +3399,7 @@ impl VitraRuntime {
             perf: perf_snap,
             settings: settings_snap,
             darkness,
+            accent: state.accent,
         };
         let shell_frame = state.shell.build_frame(&snap);
 
@@ -3688,6 +3844,10 @@ fn execute_custom_bind(state: &mut VitraState, action: &str, arg: Option<&str>) 
         }
         "launcher" => {
             state.shell.toggle_launcher();
+            None
+        }
+        "clipboard" => {
+            state.shell.toggle_clipboard();
             None
         }
         "control_center" => {

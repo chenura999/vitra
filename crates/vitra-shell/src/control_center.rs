@@ -367,11 +367,15 @@ impl ControlCenter {
 
         let has_media = media.active;
         let base_r = Self::panel_rect(output_w, has_media);
-        let scale = lerp(0.92, 1.0, p);
+        let scale = vitra_glass::active_animation_style().overlay_scale(p);
         let rect = base_r.scale_from_center(scale, scale);
 
+        let panel_r = vitra_glass::active_corner_radius().clamp(8.0, 28.0);
+        let row_r = vitra_glass::concentric_radius(panel_r, 10.0, 6.0);
+        let card_r = vitra_glass::concentric_radius(panel_r, 8.0, 6.0);
+
         base_glass.push(
-            Glass::new(rect, Corner::Radius(24.0), Material::THICK)
+            Glass::new(rect, Corner::Radius(panel_r), Material::THICK)
                 .id(CONTROL_CENTER_GLASS_ID)
                 .presence(p),
         );
@@ -391,7 +395,7 @@ impl ControlCenter {
             let row = Self::toggle_row_rect(output_w, idx);
             base_ui.push(UiCmd::Rect {
                 rect: row,
-                corner: Corner::Radius(13.0),
+                corner: Corner::Radius(row_r),
                 color: Color::rgba(1.0, 1.0, 1.0, lerp(0.30, 0.09, darkness) * p),
                 color2: None,
                 gradient_dir: Vec2::ZERO,
@@ -485,7 +489,7 @@ impl ControlCenter {
             let mr = Self::media_card_rect(output_w);
             base_ui.push(UiCmd::Rect {
                 rect: mr,
-                corner: Corner::Radius(16.0),
+                corner: Corner::Radius(card_r),
                 color: Color::rgba(1.0, 1.0, 1.0, lerp(0.36, 0.11, darkness) * p),
                 color2: None,
                 gradient_dir: Vec2::ZERO,

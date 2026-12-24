@@ -80,9 +80,10 @@ use smithay::{
         },
         relative_pointer::RelativePointerManagerState,
         selection::{
-            SelectionHandler,
+            SelectionHandler, SelectionSource, SelectionTarget,
             data_device::{
                 ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, ServerDndGrabHandler,
+                request_data_device_client_selection, set_data_device_selection,
             },
             ext_data_control::{
                 DataControlHandler as ExtDataControlHandler,
@@ -282,6 +283,10 @@ pub struct VitraState {
     pub shell_dirty: bool,
     /// Active harmonized dark-theme preference exported to spawned GTK/Qt/Electron apps.
     pub prefer_dark: bool,
+    /// Active synchronized desktop accent color (tracks wallpaper palette when Auto-Theme is ON).
+    pub accent: vitra_glass::Color,
+    /// Channel feeding newly copied client clipboard text into Vitra's built-in Clipboard History.
+    pub clipboard_tx: Option<smithay::reexports::calloop::channel::Sender<String>>,
 
     pub dmabuf_import_fn: Option<Box<dyn FnMut(Dmabuf) -> bool>>,
 }
@@ -432,6 +437,8 @@ impl VitraState {
             needs_redraw: true,
             shell_dirty: true,
             prefer_dark: true,
+            accent: vitra_glass::Color::rgb(0.18, 0.56, 1.0),
+            clipboard_tx: None,
             dmabuf_import_fn: None,
         }
     }
@@ -1179,17 +1186,38 @@ impl VitraState {
     }
 
     /// Populates `out` with native Liquid Glass backdrop panels for every visible
-    /// Wayland window that requested blur via `org_kde_kwin_blur_manager` (e.g. `foot`, `kitty`).
+    /// Wayland window that requested blur via `org_kde_kwin_blur_manager` or `[[window_rule]]`
+    /// (plus Vitra's synchronized Liquid Glass terminals!).
     pub fn collect_blurred_window_glass(&self, out: &mut Vec<vitra_glass::Glass>) {
         out.clear();
-        if !self.config.glass.app_blur || self.blurred_surfaces.is_empty() {
+        if !self.config.glass.app_blur {
             return;
         }
-        let radius = self.config.glass.app_blur_radius.clamp(0.0, 32.0);
+        let radius = self.config.glass.window_corner_radius.clamp(0.0, 24.0);
         for pl in &self.cached_placements {
             let Some(win) = self.windows.get(&pl.id) else { continue };
             let Some(surf) = Self::window_wl_surface(win) else { continue };
-            if self.blurred_surfaces.contains(&surf.id()) {
+            let auto_term_blur = if let Some(tl) = win.toplevel() {
+                with_states(tl.wl_surface(), |states| {
+                    states
+                        .data_map
+                        .get::<XdgToplevelSurfaceData>()
+                        .and_then(|d| {
+                            d.lock().ok().and_then(|g| {
+                                g.app_id.as_deref().map(|a| {
+                                    matches!(
+                                        a.to_ascii_lowercase().as_str(),
+                                        "foot" | "footclient" | "kitty" | "ghostty" | "alacritty"
+                                    )
+                                })
+                            })
+                        })
+                        .unwrap_or(false)
+                })
+            } else {
+                false
+            };
+            if self.blurred_surfaces.contains(&surf.id()) || auto_term_blur {
                 let (x, y) = self
                     .window_springs
                     .get(&pl.id)
@@ -1218,8 +1246,111 @@ impl VitraState {
         }
     }
 
+    /// Runtime directory for Vitra's generated terminal configs (avoids triggering
+    /// `inotify` hot-reload on `~/.config/vitra/vitra.toml`!).
+    fn terminal_config_dir() -> PathBuf {
+        std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/tmp"))
+    }
+
+    /// Generates synchronized Liquid Glass configs for `foot` (`alpha=0.0`) & `kitty`
+    /// (`background_opacity 0.0`) so Vitra's compositor Liquid Glass IS the terminal background,
+    /// with readable Dark/Light + dynamic wallpaper-accent palette (free of host Caelestia overrides).
+    pub fn sync_terminal_theme(&self) {
+        let dir = Self::terminal_config_dir();
+        let _ = std::fs::create_dir_all(&dir);
+
+        let user_shell = std::env::var("SHELL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "/bin/sh".to_string());
+        let acc = self.accent;
+        let hex = |c: vitra_glass::Color| -> String {
+            format!(
+                "{:02x}{:02x}{:02x}",
+                (c.r.clamp(0.0, 1.0) * 255.0).round() as u8,
+                (c.g.clamp(0.0, 1.0) * 255.0).round() as u8,
+                (c.b.clamp(0.0, 1.0) * 255.0).round() as u8,
+            )
+        };
+        let acc_hex = hex(acc);
+        let acc_soft_hex = hex(acc.lerp(vitra_glass::Color::WHITE, 0.25));
+
+        let (fg, bg, sel_bg, sel_fg, c0, c7, c8, c15) = if self.prefer_dark {
+            ("f2f5fa", "0b1019", acc_hex.as_str(), "ffffff", "1e2532", "dde4f0", "6b778d", "ffffff")
+        } else {
+            ("141a24", "f4f7fc", acc_hex.as_str(), "ffffff", "141a24", "4a5568", "68758a", "0b0f17")
+        };
+
+        let foot_ini = format!(
+            "# Auto-generated by Vitra (Liquid Glass synchronized terminal)\n\
+             shell={user_shell}\n\
+             title=Vitra Terminal\n\
+             font=JetBrains Mono Nerd Font:size=11.5\n\
+             pad=18x16\n\
+             dpi-aware=no\n\
+             \n\
+             [scrollback]\n\
+             lines=10000\n\
+             \n\
+             [cursor]\n\
+             style=beam\n\
+             beam-thickness=1.6\n\
+             \n\
+             [colors-dark]\n\
+             alpha=0.0\n\
+             foreground={fg}\n\
+             background={bg}\n\
+             cursor={bg} {acc_hex}\n\
+             selection-foreground={sel_fg}\n\
+             selection-background={sel_bg}\n\
+             regular0={c0}\n\
+             regular1=f25f5c\n\
+             regular2=42d392\n\
+             regular3=f7b84b\n\
+             regular4={acc_hex}\n\
+             regular5=c084fc\n\
+             regular6={acc_soft_hex}\n\
+             regular7={c7}\n\
+             bright0={c8}\n\
+             bright1=ff7b78\n\
+             bright2=67e8ae\n\
+             bright3=ffd075\n\
+             bright4={acc_soft_hex}\n\
+             bright5=d8b4fe\n\
+             bright6={acc_soft_hex}\n\
+             bright7={c15}\n"
+        );
+        let _ = std::fs::write(dir.join("vitra-foot-glass.ini"), foot_ini);
+
+        let kitty_conf = format!(
+            "# Auto-generated by Vitra (Liquid Glass synchronized terminal)\n\
+             shell {user_shell}\n\
+             font_family JetBrains Mono Nerd Font\n\
+             font_size 11.5\n\
+             window_padding_width 16\n\
+             background_opacity 0.0\n\
+             foreground #{fg}\n\
+             background #{bg}\n\
+             cursor #{acc_hex}\n\
+             selection_foreground #{sel_fg}\n\
+             selection_background #{sel_bg}\n\
+             color4 #{acc_hex}\n\
+             color6 #{acc_soft_hex}\n"
+        );
+        let _ = std::fs::write(dir.join("vitra-kitty-glass.conf"), kitty_conf);
+    }
+
     fn apply_session_env(&self, cmd: &mut Command) {
-        cmd.env("WAYLAND_DISPLAY", &self.socket_name)
+        // Strip leaked host compositor IPC variables so nested/migrated apps stay strictly inside Vitra!
+        cmd.env_remove("HYPRLAND_INSTANCE_SIGNATURE")
+            .env_remove("HYPRLAND_CMD")
+            .env_remove("SWAYSOCK")
+            .env_remove("I3SOCK")
+            .env_remove("NIRI_SOCKET")
+            .env("VITRA_SESSION", "1")
+            .env("WAYLAND_DISPLAY", &self.socket_name)
             .env("XDG_SESSION_TYPE", "wayland")
             .env("XDG_CURRENT_DESKTOP", "Vitra")
             .env("ELECTRON_OZONE_PLATFORM_HINT", "auto")
@@ -1302,6 +1433,8 @@ impl VitraState {
     }
 
     pub fn spawn_terminal(&self) {
+        self.sync_terminal_theme();
+        let cfg_dir = Self::terminal_config_dir();
         let configured = self.config.general.terminal.as_str();
         let candidates = [configured, "foot", "kitty"];
         for bin in candidates {
@@ -1309,10 +1442,25 @@ impl VitraState {
                 continue;
             }
             let mut cmd = Command::new(bin);
+            match bin {
+                "foot" => {
+                    let p = cfg_dir.join("vitra-foot-glass.ini");
+                    if p.is_file() {
+                        cmd.arg("--config").arg(p);
+                    }
+                }
+                "kitty" => {
+                    let p = cfg_dir.join("vitra-kitty-glass.conf");
+                    if p.is_file() {
+                        cmd.arg("--config").arg(p);
+                    }
+                }
+                _ => {}
+            }
             self.apply_session_env(&mut cmd);
             match cmd.spawn() {
                 Ok(_) => {
-                    info!("Spawned `{bin}` on WAYLAND_DISPLAY={}", self.socket_name);
+                    info!("Spawned Liquid Glass `{bin}` on WAYLAND_DISPLAY={}", self.socket_name);
                     return;
                 }
                 Err(_) => continue,
@@ -1327,7 +1475,21 @@ impl VitraState {
     /// Launches a `.desktop` application directly inside Vitra's Wayland + XWayland session.
     pub fn launch_app(&self, exec: &str, terminal: bool) {
         let mut cmd = if terminal {
-            let mut c = Command::new(&self.config.general.terminal);
+            self.sync_terminal_theme();
+            let cfg_dir = Self::terminal_config_dir();
+            let bin = self.config.general.terminal.as_str();
+            let mut c = Command::new(bin);
+            if bin == "foot" {
+                let p = cfg_dir.join("vitra-foot-glass.ini");
+                if p.is_file() {
+                    c.arg("--config").arg(p);
+                }
+            } else if bin == "kitty" {
+                let p = cfg_dir.join("vitra-kitty-glass.conf");
+                if p.is_file() {
+                    c.arg("--config").arg(p);
+                }
+            }
             c.args(["-e", "sh", "-c", exec]);
             c
         } else {
@@ -1344,6 +1506,21 @@ impl VitraState {
             ),
             Err(err) => warn!("Failed to launch `{exec}`: {err}"),
         }
+    }
+
+    /// Sets Vitra's compositor-owned clipboard selection from Clipboard History (zero daemons!).
+    pub fn set_compositor_clipboard(&mut self, text: String) {
+        self.shell.push_clipboard_entry(text.clone());
+        set_data_device_selection(
+            &self.display_handle,
+            &self.seat,
+            vec![
+                "text/plain;charset=utf-8".into(),
+                "text/plain".into(),
+                "UTF8_STRING".into(),
+            ],
+            Some(text),
+        );
     }
 }
 
@@ -1704,7 +1881,71 @@ impl SeatHandler for VitraState {
 }
 
 impl SelectionHandler for VitraState {
-    type SelectionUserData = ();
+    type SelectionUserData = Option<String>;
+
+    fn new_selection(
+        &mut self,
+        ty: SelectionTarget,
+        source: Option<SelectionSource>,
+        seat: Seat<Self>,
+    ) {
+        if ty != SelectionTarget::Clipboard {
+            return;
+        }
+        let Some(src) = source else { return };
+        let Some(tx) = self.clipboard_tx.clone() else { return };
+        let mimes = src.mime_types();
+        let wanted = ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING"]
+            .into_iter()
+            .find(|m| mimes.iter().any(|avail| avail == m));
+        let Some(mime) = wanted else { return };
+
+        if let Ok((r_fd, w_fd)) = smithay::reexports::rustix::pipe::pipe() {
+            if request_data_device_client_selection(&seat, mime.to_string(), w_fd).is_ok() {
+                std::thread::spawn(move || {
+                    use std::io::Read;
+                    let mut file = std::fs::File::from(r_fd);
+                    let mut buf = Vec::with_capacity(256);
+                    let mut chunk = [0u8; 1024];
+                    while buf.len() < 8192 {
+                        match file.read(&mut chunk) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                let take = n.min(8192 - buf.len());
+                                buf.extend_from_slice(&chunk[..take]);
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    if let Ok(text) = String::from_utf8(buf) {
+                        if !text.trim().is_empty() {
+                            let _ = tx.send(text);
+                        }
+                    }
+                });
+            }
+        }
+    }
+
+    fn send_selection(
+        &mut self,
+        ty: SelectionTarget,
+        _mime_type: String,
+        fd: std::os::unix::io::OwnedFd,
+        _seat: Seat<Self>,
+        user_data: &Self::SelectionUserData,
+    ) {
+        if ty != SelectionTarget::Clipboard {
+            return;
+        }
+        if let Some(text) = user_data.clone() {
+            std::thread::spawn(move || {
+                use std::io::Write;
+                let mut file = std::fs::File::from(fd);
+                let _ = file.write_all(text.as_bytes());
+            });
+        }
+    }
 }
 
 impl DataDeviceHandler for VitraState {

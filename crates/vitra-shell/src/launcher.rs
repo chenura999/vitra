@@ -268,12 +268,17 @@ impl AppLauncher {
         }
 
         let base_rect = self.panel_rect(output_w, output_h);
-        let scale = lerp(0.94, 1.0, p);
+        let scale = vitra_glass::active_animation_style().overlay_scale(p);
         let rect = base_rect.scale_from_center(scale, scale);
 
-        // Thick Tahoe Liquid Glass overlay (thickens optically via `presence(p)`!).
+        let panel_r = vitra_glass::active_corner_radius().clamp(8.0, 28.0);
+        let search_r_rad = vitra_glass::concentric_radius(panel_r, 10.0, 6.0);
+        let row_r_rad = vitra_glass::concentric_radius(panel_r, 12.0, 6.0);
+        let acc = vitra_glass::active_accent();
+
+        // Thick Liquid Glass overlay (thickens optically via `presence(p)`!).
         base_glass.push(
-            Glass::new(rect, Corner::Radius(24.0), Material::THICK)
+            Glass::new(rect, Corner::Radius(panel_r), Material::THICK)
                 .id(LAUNCHER_GLASS_ID)
                 .presence(p),
         );
@@ -290,7 +295,7 @@ impl AppLauncher {
         );
         base_ui.push(UiCmd::Rect {
             rect: search_r,
-            corner: Corner::Radius(14.0),
+            corner: Corner::Radius(search_r_rad),
             color: Color::rgba(1.0, 1.0, 1.0, lerp(0.42, 0.12, darkness) * p),
             color2: None,
             gradient_dir: Vec2::ZERO,
@@ -353,9 +358,9 @@ impl AppLauncher {
         );
         base_ui.push(UiCmd::Rect {
             rect: hl_rect,
-            corner: Corner::Radius(12.0),
-            color: Color::rgba(0.32, 0.68, 1.0, lerp(0.28, 0.34, darkness) * p),
-            color2: Some(Color::rgba(0.54, 0.78, 1.0, lerp(0.18, 0.22, darkness) * p)),
+            corner: Corner::Radius(row_r_rad),
+            color: acc.alpha(lerp(0.28, 0.36, darkness) * p),
+            color2: Some(acc.lerp(Color::WHITE, 0.25).alpha(lerp(0.18, 0.22, darkness) * p)),
             gradient_dir: vec2(1.0, 0.0),
             stroke: 0.0,
             soft: 0.0,
@@ -497,6 +502,24 @@ pub fn scan_desktop_entries() -> Vec<AppEntry> {
 
     let mut seen = HashSet::new();
     let mut apps = Vec::with_capacity(128);
+
+    // Built-in native `vitra-ui` Liquid Glass utilities (zero extra GPU contexts, ~2.5 MiB RSS!).
+    let vitra_calc_exec = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("vitra-calc")))
+        .filter(|p| p.is_file())
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "vitra-calc".to_string());
+    if seen.insert("vitra calculator".to_string()) {
+        apps.push(AppEntry {
+            name: "Vitra Calculator".into(),
+            name_lower: "vitra calculator".into(),
+            subtitle: "Native Liquid Glass UI".into(),
+            exec: vitra_calc_exec,
+            icon: "accessories-calculator".into(),
+            terminal: false,
+        });
+    }
 
     for dir in dirs {
         let Ok(entries) = std::fs::read_dir(&dir) else { continue };

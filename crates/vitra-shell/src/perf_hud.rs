@@ -89,8 +89,11 @@ impl LiquidPerfHud {
         let h = 114.0;
         let y_off = lerp(18.0, 0.0, p);
         let card = Rect::from_min_size(vec2(14.0, (output_h - h - 14.0 + y_off).max(52.0)), vec2(w, h));
+        let hud_r = vitra_glass::active_corner_radius().clamp(8.0, 24.0);
+        let graph_r_rad = vitra_glass::concentric_radius(hud_r, 10.0, 4.0);
+        let acc = vitra_glass::active_accent();
         base_glass.push(
-            Glass::new(card, Corner::Radius(18.0), Material::REGULAR)
+            Glass::new(card, Corner::Radius(hud_r), Material::REGULAR)
                 .id(PERF_HUD_GLASS_ID)
                 .presence(p),
         );
@@ -126,7 +129,7 @@ impl LiquidPerfHud {
             text: mode_badge.into(),
             pos: vec2(card.max.x - 14.0, card.min.y + 18.0),
             size: 10.0,
-            color: Color::rgba(0.45, 0.82, 1.0, 0.94 * p),
+            color: acc.lerp(Color::WHITE, 0.25).alpha(0.94 * p),
             align: TextAlign::Right,
         });
 
@@ -174,7 +177,7 @@ impl LiquidPerfHud {
         let graph_r = Rect::from_min_size(vec2(card.min.x + 14.0, card.min.y + 70.0), vec2(w - 28.0, 32.0));
         base_ui.push(UiCmd::Rect {
             rect: graph_r,
-            corner: Corner::Radius(8.0),
+            corner: Corner::Radius(graph_r_rad),
             color: Color::rgba(0.0, 0.0, 0.0, lerp(0.10, 0.24, darkness) * p),
             color2: None,
             gradient_dir: Vec2::ZERO,

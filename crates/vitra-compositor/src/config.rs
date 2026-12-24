@@ -135,8 +135,10 @@ pub struct GlassSection {
     pub app_blur_radius: f32,
     /// macOS-style continuous squircle window corner radius in logical points (`0..=24`).
     pub window_corner_radius: f32,
-    /// Automatically harmonize Dark/Light theme to match the active wallpaper's luminance.
+    /// Automatically harmonize Dark/Light theme & chromatic accent to match the active wallpaper.
     pub auto_theme_from_wallpaper: bool,
+    /// Motion feel across Dynamic Island & overlays: `"bloom"` | `"vitra"` | `"subtle"` | `"off"`.
+    pub animation_style: String,
 }
 
 impl Default for GlassSection {
@@ -149,11 +151,16 @@ impl Default for GlassSection {
             app_blur_radius: 10.0,
             window_corner_radius: 12.0,
             auto_theme_from_wallpaper: false,
+            animation_style: "bloom".into(),
         }
     }
 }
 
 impl GlassSection {
+    pub fn parsed_animation_style(&self) -> vitra_glass::AnimationStyle {
+        vitra_glass::AnimationStyle::from_str(&self.animation_style)
+    }
+
     pub fn parsed_quality(&self) -> Quality {
         match self.quality.trim().to_ascii_lowercase().as_str() {
             "full" => Quality::Full,

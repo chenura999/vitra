@@ -195,6 +195,11 @@ impl Color {
     }
 
     #[inline]
+    pub const fn rgb(r: f32, g: f32, b: f32) -> Self {
+        Self { r, g, b, a: 1.0 }
+    }
+
+    #[inline]
     pub const fn gray(v: f32) -> Self {
         Self { r: v, g: v, b: v, a: 1.0 }
     }

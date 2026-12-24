@@ -3,7 +3,150 @@
 //! Optical parameterization and presets adapted from `MasterKPG/rust-glass`
 //! (MIT / Apache-2.0, Copyright 2026 Mohammad Amara).
 
+use std::cell::Cell;
+
 use crate::math::{Color, Rect, Vec2, lerp, vec2};
+use crate::physics::{Spring, Tuning};
+
+/// Configurable motion feel across the Dynamic Island and all Liquid Glass overlays.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum AnimationStyle {
+    /// Smooth origin-bloom morphing (surfaces bloom seamlessly from their trigger pill/island).
+    #[default]
+    Bloom,
+    /// Energetic elastic liquid springs with lively bounce and stretch.
+    Vitra,
+    /// Calm critically-damped micro-glide with zero overshoot.
+    Subtle,
+    /// Instant zero-animation transitions for raw speed.
+    Off,
+}
+
+impl AnimationStyle {
+    pub const ALL: [AnimationStyle; 4] = [
+        AnimationStyle::Bloom,
+        AnimationStyle::Vitra,
+        AnimationStyle::Subtle,
+        AnimationStyle::Off,
+    ];
+
+    #[inline]
+    pub fn name(self) -> &'static str {
+        match self {
+            AnimationStyle::Bloom => "Bloom",
+            AnimationStyle::Vitra => "Vitra",
+            AnimationStyle::Subtle => "Subtle",
+            AnimationStyle::Off => "Off",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "vitra" | "elastic" | "bouncy" => AnimationStyle::Vitra,
+            "subtle" | "minimal" | "calm" => AnimationStyle::Subtle,
+            "off" | "none" | "instant" => AnimationStyle::Off,
+            _ => AnimationStyle::Bloom,
+        }
+    }
+
+    /// Steps an overlay's `0..=1` open/close presence spring using this motion feel.
+    pub fn step_presence(self, spring: &mut Spring, open: bool, dt: f32) -> bool {
+        let target = if open { 1.0 } else { 0.0 };
+        match self {
+            AnimationStyle::Off => {
+                let changed = (spring.value - target).abs() > 1e-4 || spring.velocity.abs() > 1e-4;
+                spring.value = target;
+                spring.velocity = 0.0;
+                changed
+            }
+            AnimationStyle::Bloom => spring.step(
+                target,
+                if open { Tuning::new(0.28, 0.90) } else { Tuning::new(0.20, 0.97) },
+                dt,
+            ),
+            AnimationStyle::Vitra => spring.step(
+                target,
+                if open { Tuning::new(0.24, 0.78) } else { Tuning::new(0.18, 0.92) },
+                dt,
+            ),
+            AnimationStyle::Subtle => spring.step(
+                target,
+                if open { Tuning::new(0.19, 1.0) } else { Tuning::new(0.15, 1.0) },
+                dt,
+            ),
+        }
+    }
+
+    /// Steps a continuous morph spring (e.g., Dynamic Island width/height/radius) with this feel.
+    pub fn step_morph(self, spring: &mut Spring, target: f32, dt: f32) -> bool {
+        match self {
+            AnimationStyle::Off => {
+                let changed = (spring.value - target).abs() > 0.01 || spring.velocity.abs() > 0.01;
+                spring.value = target;
+                spring.velocity = 0.0;
+                changed
+            }
+            AnimationStyle::Bloom => spring.step(target, Tuning::new(0.29, 0.88), dt),
+            AnimationStyle::Vitra => spring.step(target, Tuning::new(0.26, 0.76), dt),
+            AnimationStyle::Subtle => spring.step(target, Tuning::new(0.21, 1.0), dt),
+        }
+    }
+
+    /// Computes scale factor for blooming overlays at presence `p` (`0..=1`).
+    #[inline]
+    pub fn overlay_scale(self, p: f32) -> f32 {
+        match self {
+            AnimationStyle::Bloom => lerp(0.90, 1.0, p),
+            AnimationStyle::Vitra => lerp(0.88, 1.0, p),
+            AnimationStyle::Subtle => lerp(0.97, 1.0, p),
+            AnimationStyle::Off => 1.0,
+        }
+    }
+}
+
+thread_local! {
+    static ACTIVE_ACCENT: Cell<Color> = const { Cell::new(Color::rgba(0.18, 0.56, 1.0, 1.0)) };
+    static ACTIVE_CORNER_RADIUS: Cell<f32> = const { Cell::new(16.0) };
+    static ACTIVE_ANIMATION_STYLE: Cell<AnimationStyle> = const { Cell::new(AnimationStyle::Bloom) };
+}
+
+/// Updates the synchronized desktop Liquid Glass accent color, base corner radius,
+/// and animation style applied uniformly across all `vitra-glass`, `vitra-shell`, and `vitra-ui` surfaces.
+#[inline]
+pub fn set_active_theme_tokens(accent: Color, corner_radius: f32, anim_style: AnimationStyle) {
+    ACTIVE_ACCENT.with(|c| c.set(accent.alpha(1.0)));
+    ACTIVE_CORNER_RADIUS.with(|r| r.set(corner_radius.clamp(0.0, 28.0)));
+    ACTIVE_ANIMATION_STYLE.with(|a| a.set(anim_style));
+}
+
+/// Active synchronized desktop motion feel (`Bloom` / `Vitra` / `Subtle` / `Off`).
+#[inline]
+pub fn active_animation_style() -> AnimationStyle {
+    ACTIVE_ANIMATION_STYLE.with(Cell::get)
+}
+
+/// Active synchronized desktop accent color (automatically tracks wallpaper chromatic harmony!).
+#[inline]
+pub fn active_accent() -> Color {
+    ACTIVE_ACCENT.with(Cell::get)
+}
+
+/// Active synchronized desktop outer corner radius in logical pixels.
+#[inline]
+pub fn active_corner_radius() -> f32 {
+    ACTIVE_CORNER_RADIUS.with(Cell::get)
+}
+
+/// Concentric inner corner radius (`R_inner = max(R_outer - inset, min_r)`) so nested cards,
+/// inputs, and buttons trace exact concentric curvature inside their parent Liquid Glass panel.
+#[inline]
+pub fn concentric_radius(outer: f32, inset: f32, min_r: f32) -> f32 {
+    if outer <= 0.5 {
+        0.0
+    } else {
+        (outer - inset).max(min_r.min(outer))
+    }
+}
 
 /// Continuous-curvature corner shapes (superellipses / squircles).
 #[derive(Clone, Copy, Debug, PartialEq)]

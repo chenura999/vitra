@@ -228,8 +228,11 @@ impl LiquidLockScreen {
         // 3. Centered Liquid Glass Auth Card.
         let card = Self::card_rect(output_w, output_h, self.shake.value);
         let scaled_card = card.scale_from_center(lerp(0.94, 1.0, p), lerp(0.94, 1.0, p));
+        let card_r = vitra_glass::active_corner_radius().clamp(10.0, 28.0);
+        let inner_r = vitra_glass::concentric_radius(card_r, 12.0, 6.0);
+        let acc = vitra_glass::active_accent();
         base_glass.push(
-            Glass::new(scaled_card, Corner::Radius(26.0), Material::REGULAR)
+            Glass::new(scaled_card, Corner::Radius(card_r), Material::REGULAR)
                 .id(LOCK_CARD_GLASS_ID)
                 .presence(p),
         );
@@ -244,8 +247,8 @@ impl LiquidLockScreen {
         base_ui.push(UiCmd::Rect {
             rect: badge_r,
             corner: Corner::Capsule,
-            color: Color::rgba(0.32, 0.64, 1.0, 0.85 * p),
-            color2: Some(Color::rgba(0.68, 0.45, 1.0, 0.85 * p)),
+            color: acc.alpha(0.88 * p),
+            color2: Some(acc.lerp(Color::WHITE, 0.28).alpha(0.85 * p)),
             gradient_dir: vec2(1.0, 1.0),
             stroke: 0.0,
             soft: 0.0,
@@ -275,7 +278,7 @@ impl LiquidLockScreen {
         let input_r = Self::input_rect(scaled_card);
         base_ui.push(UiCmd::Rect {
             rect: input_r,
-            corner: Corner::Radius(12.0),
+            corner: Corner::Radius(inner_r),
             color: Color::rgba(0.0, 0.0, 0.0, lerp(0.12, 0.28, darkness) * p),
             color2: None,
             gradient_dir: Vec2::ZERO,
@@ -285,11 +288,11 @@ impl LiquidLockScreen {
         let ring_col = if self.error_msg.is_some() {
             Color::rgba(1.0, 0.36, 0.36, 0.88 * p)
         } else {
-            Color::rgba(0.55, 0.82, 1.0, 0.68 * p)
+            acc.lerp(Color::WHITE, 0.22).alpha(0.75 * p)
         };
         base_ui.push(UiCmd::Rect {
             rect: input_r,
-            corner: Corner::Radius(12.0),
+            corner: Corner::Radius(inner_r),
             color: ring_col,
             color2: None,
             gradient_dir: Vec2::ZERO,
@@ -326,7 +329,7 @@ impl LiquidLockScreen {
         let btn_label = if self.verifying { "Checking…" } else { "Unlock" };
         self.unlock_btn.emit(
             btn_r,
-            Corner::Radius(12.0),
+            Corner::Radius(inner_r),
             btn_label,
             13.5,
             ButtonKind::Prominent,

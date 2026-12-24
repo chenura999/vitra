@@ -18,7 +18,6 @@ use crate::widgets::LiquidSlider;
 pub const HOSTED_UI_BASE_GLASS_ID: u64 = 300;
 const HEADER_H: f32 = 40.0;
 const BODY_PAD: f32 = 14.0;
-const CORNER_R: f32 = 22.0;
 
 /// Flattened, laid-out interactive/visual node for hit-testing & single-pass emission.
 enum LayoutItem {
@@ -442,8 +441,13 @@ impl HostedSurface {
         let scale = lerp(0.94, 1.0, p);
         let r = raw.scale_from_center(scale, scale);
 
+        let surf_r = vitra_glass::active_corner_radius().clamp(8.0, 28.0);
+        let card_r = vitra_glass::concentric_radius(surf_r, 8.0, 6.0);
+        let ctrl_r = vitra_glass::concentric_radius(surf_r, 12.0, 6.0);
+        let acc = vitra_glass::active_accent();
+
         base_glass.push(
-            Glass::new(r, Corner::Radius(CORNER_R), self.material())
+            Glass::new(r, Corner::Radius(surf_r), self.material())
                 .id(HOSTED_UI_BASE_GLASS_ID + self.id)
                 .presence(p),
         );
@@ -511,7 +515,7 @@ impl HostedSurface {
                     let v = lerp(1.0, 1.0, darkness);
                     base_ui.push(UiCmd::Rect {
                         rect: *rect,
-                        corner: Corner::Radius(14.0),
+                        corner: Corner::Radius(card_r),
                         color: Color::rgba(v, v, v, lerp(0.32, 0.08, darkness) * p),
                         color2: None,
                         gradient_dir: Vec2::ZERO,
@@ -520,7 +524,7 @@ impl HostedSurface {
                     });
                     base_ui.push(UiCmd::Rect {
                         rect: *rect,
-                        corner: Corner::Radius(14.0),
+                        corner: Corner::Radius(card_r),
                         color: Color::rgba(v, v, v, lerp(0.45, 0.12, darkness) * p),
                         color2: None,
                         gradient_dir: Vec2::ZERO,
@@ -556,13 +560,13 @@ impl HostedSurface {
                     let kind = match style {
                         ButtonStyle::Glass => ButtonKind::Glass,
                         ButtonStyle::Prominent => ButtonKind::Prominent,
-                        ButtonStyle::Tinted => ButtonKind::Tinted(Color::rgba(0.24, 0.54, 0.96, 0.62)),
+                        ButtonStyle::Tinted => ButtonKind::Tinted(acc.alpha(0.62)),
                         ButtonStyle::Destructive => ButtonKind::Destructive,
                     };
                     if let Some(btn) = self.buttons.get(id) {
                         btn.emit(
                             *rect,
-                            Corner::Radius(12.0),
+                            Corner::Radius(ctrl_r),
                             label.clone(),
                             15.0,
                             kind,
@@ -654,8 +658,8 @@ impl HostedSurface {
                         base_ui.push(UiCmd::Rect {
                             rect: fill,
                             corner: Corner::Capsule,
-                            color: Color::rgba(0.24, 0.56, 0.98, 0.92 * p),
-                            color2: Some(Color::rgba(0.42, 0.72, 1.0, 0.95 * p)),
+                            color: acc.alpha(0.92 * p),
+                            color2: Some(acc.lerp(Color::WHITE, 0.25).alpha(0.95 * p)),
                             gradient_dir: vec2(1.0, 0.0),
                             stroke: 0.0,
                             soft: 0.0,
@@ -667,7 +671,7 @@ impl HostedSurface {
                     let v = lerp(1.0, 1.0, darkness);
                     base_ui.push(UiCmd::Rect {
                         rect: *rect,
-                        corner: Corner::Radius(10.0),
+                        corner: Corner::Radius(ctrl_r),
                         color: Color::rgba(v, v, v, lerp(0.36, 0.10, darkness) * p),
                         color2: None,
                         gradient_dir: Vec2::ZERO,
@@ -677,8 +681,8 @@ impl HostedSurface {
                     if focused {
                         base_ui.push(UiCmd::Rect {
                             rect: *rect,
-                            corner: Corner::Radius(10.0),
-                            color: Color::rgba(0.28, 0.60, 1.0, 0.85 * p),
+                            corner: Corner::Radius(ctrl_r),
+                            color: acc.alpha(0.88 * p),
                             color2: None,
                             gradient_dir: Vec2::ZERO,
                             stroke: 1.4,
