@@ -231,7 +231,16 @@ impl IconResolver {
     }
 
     /// Resolves and decodes `icon_name` into a `64×64` premultiplied `RGBA8` buffer.
+    ///
+    /// Supports an optional `"cover:<path>"` prefix for 16:10 center-cropped
+    /// wallpaper gallery thumbnails (zero extra GPU textures or draw calls!).
     pub fn load_icon(&self, icon_name: &str) -> Option<Vec<u8>> {
+        if let Some(raw_path) = icon_name.strip_prefix("cover:") {
+            let p = Path::new(raw_path);
+            let bytes = std::fs::read(p).ok()?;
+            return decode_cover_thumbnail(&bytes, 16.0 / 10.0);
+        }
+
         let path = self.resolve_path(icon_name)?;
         let ext = path
             .extension()
@@ -422,6 +431,39 @@ pub fn decode_image_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
             out[di + 2] = ((src[si + 2] as u32 * a + 127) / 255) as u8;
             out[di + 3] = a as u8;
         }
+    }
+    Some(out)
+}
+
+/// Decodes a wallpaper image into a `16:10`-cropped, full-bleed `ICON_PX×ICON_PX`
+/// opaque premultiplied `RGBA8` tile (rendered cleanly into a `16:10` gallery card).
+pub fn decode_cover_thumbnail(bytes: &[u8], target_aspect: f32) -> Option<Vec<u8>> {
+    let img = image::load_from_memory(bytes).ok()?;
+    let (w, h) = (img.width(), img.height());
+    if w == 0 || h == 0 {
+        return None;
+    }
+    // Fast pre-shrink huge 4K/5K wallpapers before exact crop & filter.
+    let working = if w > 512 || h > 512 {
+        img.thumbnail(384, 384)
+    } else {
+        img
+    };
+    let (ww, wh) = (working.width(), working.height());
+    let src_aspect = ww as f32 / wh.max(1) as f32;
+    let cropped = if src_aspect > target_aspect {
+        let new_w = ((wh as f32 * target_aspect).round() as u32).clamp(1, ww);
+        let cx = (ww - new_w) / 2;
+        working.crop_imm(cx, 0, new_w, wh)
+    } else {
+        let new_h = ((ww as f32 / target_aspect).round() as u32).clamp(1, wh);
+        let cy = (wh - new_h) / 2;
+        working.crop_imm(0, cy, ww, new_h)
+    };
+    let scaled = cropped.resize_exact(ICON_PX, ICON_PX, FilterType::Triangle).to_rgba8();
+    let mut out = scaled.into_raw();
+    for px in out.chunks_exact_mut(4) {
+        px[3] = 255;
     }
     Some(out)
 }

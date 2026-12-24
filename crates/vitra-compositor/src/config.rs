@@ -58,6 +58,8 @@ impl Default for VitraConfig {
 pub struct GeneralConfig {
     pub terminal: String,
     pub wallpaper: Option<String>,
+    pub wallpaper_dir: Option<String>,
+    pub cursor_size: u32,
     pub xwayland: bool,
     pub exec_once: Vec<String>,
 }
@@ -67,6 +69,8 @@ impl Default for GeneralConfig {
         Self {
             terminal: "foot".into(),
             wallpaper: None,
+            wallpaper_dir: None,
+            cursor_size: 24,
             xwayland: true,
             exec_once: Vec::new(),
         }
@@ -119,6 +123,10 @@ pub struct GlassSection {
     pub frost: f32,
     pub app_blur: bool,
     pub app_blur_radius: f32,
+    /// macOS-style continuous squircle window corner radius in logical points (`0..=24`).
+    pub window_corner_radius: f32,
+    /// Automatically harmonize Dark/Light theme to match the active wallpaper's luminance.
+    pub auto_theme_from_wallpaper: bool,
 }
 
 impl Default for GlassSection {
@@ -129,6 +137,8 @@ impl Default for GlassSection {
             frost: 0.5,
             app_blur: true,
             app_blur_radius: 10.0,
+            window_corner_radius: 12.0,
+            auto_theme_from_wallpaper: false,
         }
     }
 }

@@ -226,6 +226,10 @@ pub struct VitraState {
     last_configured: HashMap<WindowId, (LayoutRect, bool, bool, bool)>,
     pub(crate) next_window_id: u64,
     pub cached_placements: Vec<WindowPlacement>,
+    /// Live rendered placements locked 1:1 to each mapped window's actual `Space`
+    /// location and committed `Window::geometry()` (never stale target rects!).
+    pub rendered_placements: Vec<WindowPlacement>,
+    pub windows_animating: bool,
     pub focused_title_cache: String,
 
     pub pointer_location: Point<f64, Logical>,
@@ -351,6 +355,8 @@ impl VitraState {
             last_configured: HashMap::new(),
             next_window_id: 1,
             cached_placements: Vec::new(),
+            rendered_placements: Vec::new(),
+            windows_animating: false,
             focused_title_cache: String::new(),
             pointer_location: Point::from((width as f64 * 0.5, height as f64 * 0.5)),
             cursor_status: CursorImageStatus::default_named(),
@@ -632,9 +638,40 @@ impl VitraState {
         }
 
         self.cached_placements = placements;
+        self.refresh_rendered_placements();
         self.refresh_focused_title();
         self.shell_dirty = true;
         self.needs_redraw = true;
+    }
+
+    /// Rebuilds [`Self::rendered_placements`] from each window's **actual** `Space`
+    /// location and committed `Window::geometry()` so overlays (like the subtle tiled
+    /// focus hairline) never detach, overshoot, or swing away from the real window.
+    /// Returns `true` if the rendered list changed.
+    pub fn refresh_rendered_placements(&mut self) -> bool {
+        let suppress_focus = self.windows_animating || self.window_drag.is_some();
+        let mut next = Vec::with_capacity(self.cached_placements.len());
+        for pl in &self.cached_placements {
+            let Some(win) = self.windows.get(&pl.id) else { continue };
+            let Some(loc) = self.space.element_location(win) else { continue };
+            let geo = win.geometry();
+            if geo.size.w <= 0 || geo.size.h <= 0 {
+                continue;
+            }
+            next.push(WindowPlacement {
+                id: pl.id,
+                rect: LayoutRect::new(loc.x, loc.y, geo.size.w, geo.size.h),
+                floating: pl.floating,
+                fullscreen: pl.fullscreen,
+                focused: pl.focused && !suppress_focus,
+            });
+        }
+        if next != self.rendered_placements {
+            self.rendered_placements = next;
+            true
+        } else {
+            false
+        }
     }
 
     pub(crate) fn refresh_focused_title(&mut self) {
@@ -765,6 +802,12 @@ impl VitraState {
         }
         if moving {
             self.needs_redraw = true;
+        }
+        if moving != self.windows_animating {
+            self.windows_animating = moving;
+            if self.refresh_rendered_placements() {
+                self.shell_dirty = true;
+            }
         }
         moving
     }
@@ -1080,9 +1123,15 @@ impl VitraState {
                     .get(&pl.id)
                     .map(|sp| (sp.x.value, sp.y.value))
                     .unwrap_or((pl.rect.x as f32, pl.rect.y as f32));
+                let geo = win.geometry();
+                let (bw, bh) = if geo.size.w > 0 && geo.size.h > 0 {
+                    (geo.size.w as f32, geo.size.h as f32)
+                } else {
+                    (pl.rect.w as f32, pl.rect.h as f32)
+                };
                 let r = vitra_glass::Rect::from_min_size(
                     vitra_glass::vec2(x, y),
-                    vitra_glass::vec2(pl.rect.w as f32, pl.rect.h as f32),
+                    vitra_glass::vec2(bw, bh),
                 );
                 let corner = if pl.fullscreen {
                     vitra_glass::Corner::Radius(0.0)
@@ -1112,6 +1161,7 @@ impl VitraState {
                 "GTK_THEME",
                 if self.prefer_dark { "adw-gtk3-dark" } else { "adw-gtk3" },
             )
+            .env("XCURSOR_SIZE", self.config.general.cursor_size.clamp(18, 48).to_string())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -1311,6 +1361,9 @@ impl CompositorHandler for VitraState {
                 if self.focused_title_cache.len() != prev_len || self.focused_title_cache != prev {
                     self.shell_dirty = true;
                 }
+            }
+            if self.refresh_rendered_placements() {
+                self.shell_dirty = true;
             }
             self.maybe_apply_window_rules(id);
         }

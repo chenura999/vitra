@@ -33,7 +33,9 @@ pub use launcher::{AppLauncher, LAUNCHER_GLASS_ID};
 pub use lock_screen::{LOCK_CARD_GLASS_ID, LOCK_VEIL_GLASS_ID, LiquidLockScreen, LockAction};
 pub use notifications::{IncomingNotification, NOTIF_BASE_GLASS_ID, NotificationCenter};
 pub use perf_hud::{FRAMETIME_SAMPLES, LiquidPerfHud, PERF_HUD_GLASS_ID, PerfSnapshot};
-pub use settings::{BarPrefs, LiquidSettings, SETTINGS_GLASS_ID, SettingsAction, SettingsState};
+pub use settings::{
+    BarPrefs, LiquidSettings, SETTINGS_GLASS_ID, SettingsAction, SettingsState, SettingsTab,
+};
 pub use widgets::{LiquidSegmented, LiquidSlider};
 
 pub const BAR_ID_LEFT: u64 = 10;
@@ -75,8 +77,12 @@ pub enum ShellAction {
     CycleQuality,
     CycleTheme,
     SetTheme(GlassTheme),
+    SetWindowCornerRadius(f32),
+    SetCursorSize(u32),
     SetAppBlur(bool),
     SetAppBlurRadius(f32),
+    SetAutoThemeFromWallpaper(bool),
+    SetWallpaper(Option<String>),
     SetGapInner(i32),
     SetGapOuter(i32),
     SetDefaultRatio(f32),
@@ -340,6 +346,14 @@ impl LiquidShell {
         self.context_menu.close();
         self.power_dialog.close();
         self.settings.open_panel();
+    }
+
+    pub fn open_settings_tab(&mut self, tab: SettingsTab) {
+        self.launcher.close();
+        self.control_center.close();
+        self.context_menu.close();
+        self.power_dialog.close();
+        self.settings.open_tab(tab);
     }
 
     pub fn set_bar_prefs(&mut self, prefs: BarPrefs) {
@@ -941,7 +955,10 @@ impl LiquidShell {
     }
 
     /// Handles mouse wheel scrolling. Returns `(consumed, Option<ShellAction>)`.
-    pub fn on_pointer_scroll(&mut self, delta_y: f32, output_w: f32) -> (bool, Option<ShellAction>) {
+    pub fn on_pointer_scroll(&mut self, delta_y: f32, output_w: f32, output_h: f32) -> (bool, Option<ShellAction>) {
+        if self.settings.on_scroll(delta_y, self.pointer, output_w, output_h) {
+            return (true, None);
+        }
         if self.launcher.on_scroll(delta_y) {
             return (true, None);
         }
@@ -1019,8 +1036,12 @@ impl LiquidShell {
             SettingsAction::SetTheme(t) => Some(ShellAction::SetTheme(t)),
             SettingsAction::CycleQuality => Some(ShellAction::CycleQuality),
             SettingsAction::SetFrost(f) => Some(ShellAction::SetFrost(f)),
+            SettingsAction::SetWindowCornerRadius(r) => Some(ShellAction::SetWindowCornerRadius(r)),
+            SettingsAction::SetCursorSize(sz) => Some(ShellAction::SetCursorSize(sz)),
             SettingsAction::SetAppBlur(b) => Some(ShellAction::SetAppBlur(b)),
             SettingsAction::SetAppBlurRadius(r) => Some(ShellAction::SetAppBlurRadius(r)),
+            SettingsAction::SetAutoThemeFromWallpaper(a) => Some(ShellAction::SetAutoThemeFromWallpaper(a)),
+            SettingsAction::SetWallpaper(p) => Some(ShellAction::SetWallpaper(p)),
             SettingsAction::SetGapInner(g) => Some(ShellAction::SetGapInner(g)),
             SettingsAction::SetGapOuter(g) => Some(ShellAction::SetGapOuter(g)),
             SettingsAction::SetDefaultRatio(r) => Some(ShellAction::SetDefaultRatio(r)),
@@ -1124,22 +1145,37 @@ impl LiquidShell {
         }
 
         if !snap.has_fullscreen {
-            // 0. Glowing focus ring around focused window.
-            for pl in snap.placements {
-                if pl.focused {
-                    let r = Rect::from_min_size(
-                        vec2(pl.rect.x as f32 - 1.5, pl.rect.y as f32 - 1.5),
-                        vec2(pl.rect.w as f32 + 3.0, pl.rect.h as f32 + 3.0),
-                    );
-                    self.base_ui_buf.push(UiCmd::Rect {
-                        rect: r,
-                        corner: Corner::Radius(10.0),
-                        color: Color::rgba(0.55, 0.82, 1.0, 0.72),
-                        color2: Some(Color::rgba(0.92, 0.65, 1.0, 0.55)),
-                        gradient_dir: vec2(1.0, 1.0),
-                        stroke: 1.8,
-                        soft: 0.0,
-                    });
+            // 0. Whisper-subtle focus hairline ONLY when 2+ tiled windows share the screen
+            //    (never shown for single windows, floating windows, or while moving/animating).
+            let tiled_count = snap
+                .placements
+                .iter()
+                .filter(|p| !p.floating && !p.fullscreen)
+                .count();
+            if tiled_count >= 2 {
+                for pl in snap.placements {
+                    if pl.focused && !pl.floating && !pl.fullscreen {
+                        let r = Rect::from_min_size(
+                            vec2(pl.rect.x as f32 - 0.5, pl.rect.y as f32 - 0.5),
+                            vec2(pl.rect.w as f32 + 1.0, pl.rect.h as f32 + 1.0),
+                        );
+                        let rim = Color::rgba(
+                            lerp(0.10, 1.0, d),
+                            lerp(0.14, 1.0, d),
+                            lerp(0.22, 1.0, d),
+                            lerp(0.18, 0.22, d),
+                        );
+                        let corner_r = snap.settings.window_corner_radius.clamp(0.0, 24.0);
+                        self.base_ui_buf.push(UiCmd::Rect {
+                            rect: r,
+                            corner: Corner::Radius(corner_r),
+                            color: rim,
+                            color2: None,
+                            gradient_dir: Vec2::ZERO,
+                            stroke: 1.0,
+                            soft: 0.0,
+                        });
+                    }
                 }
             }
 

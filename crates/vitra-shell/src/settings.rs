@@ -1,16 +1,21 @@
 //! Native Liquid Glass System Settings panel (`Mod + ,` / Control Center / `vitrac settings`).
 //!
 //! Built 100% from reusable `vitra-glass` optical widgets (`LiquidToggle`, `LiquidButton`,
-//! `LiquidSlider`) with a clean left sidebar and live-applied, persistent settings across:
-//! 1. **Appearance** (Harmonized Theme Dark/Light/Auto, Quality, Frost, App Window Blur & Radius)
-//! 2. **Layout** (Inner Gap, Outer Margin, BSP Split Ratio, Window Animations)
-//! 3. **Top Bar** (Customize visible Top Bar modules: Workspaces, Window Title, Clock, Volume, Metrics)
-//! 4. **Network & Sound** (Wi-Fi, Bluetooth, PipeWire Output Volume)
-//! 5. **System** (Native XWayland, Live Perf HUD, Optical Lens Card, Save to `vitra.toml`, telemetry)
+//! `LiquidSlider`, `LiquidScrollArea`, `UiCmd::Icon`) with a clean left sidebar and
+//! live-applied, persistent settings across:
+//! 1. **Appearance** (Harmonized Theme Dark/Light/Auto, Quality, Frost, macOS Window Corners, Cursor Size, App Blur)
+//! 2. **Wallpaper** (Match Theme to Wallpaper toggle + scrollable Liquid Glass thumbnail gallery viewer)
+//! 3. **Layout** (Inner Gap, Outer Margin, BSP Split Ratio, Window Animations)
+//! 4. **Top Bar** (Customize visible Top Bar modules: Workspaces, Window Title, Clock, Volume, Metrics)
+//! 5. **Network & Sound** (Wi-Fi, Bluetooth, PipeWire Output Volume)
+//! 6. **System** (Native XWayland, Live Perf HUD, Optical Lens Card, Save to `vitra.toml`, telemetry)
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 
 use vitra_glass::{
-    ButtonKind, Color, Corner, Glass, GlassTheme, LiquidButton, LiquidToggle, Material, Quality,
-    Rect, Spring, TextAlign, Tuning, UiCmd, Vec2, lerp, vec2,
+    ButtonKind, Color, Corner, Glass, GlassTheme, LiquidButton, LiquidScrollArea, LiquidToggle,
+    Material, Quality, Rect, Spring, TextAlign, Tuning, UiCmd, Vec2, lerp, vec2,
 };
 
 use crate::control_center::SystemStatus;
@@ -42,13 +47,18 @@ impl Default for BarPrefs {
 }
 
 /// Live snapshot of mutable compositor settings rendered inside [`LiquidSettings`].
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct SettingsState {
     pub theme: GlassTheme,
     pub quality: Quality,
     pub frost: f32,
+    pub window_corner_radius: f32,
+    pub cursor_size: u32,
     pub app_blur: bool,
     pub app_blur_radius: f32,
+    pub auto_theme_from_wallpaper: bool,
+    pub active_wallpaper: Option<String>,
+    pub wallpaper_dir: Option<String>,
     pub gap_inner: i32,
     pub gap_outer: i32,
     pub default_ratio: f32,
@@ -63,8 +73,13 @@ impl Default for SettingsState {
             theme: GlassTheme::Dark,
             quality: Quality::Auto,
             frost: 0.5,
+            window_corner_radius: 12.0,
+            cursor_size: 24,
             app_blur: true,
             app_blur_radius: 10.0,
+            auto_theme_from_wallpaper: false,
+            active_wallpaper: None,
+            wallpaper_dir: None,
             gap_inner: 10,
             gap_outer: 14,
             default_ratio: 0.5,
@@ -76,13 +91,17 @@ impl Default for SettingsState {
 }
 
 /// Live setting mutations emitted back to `vitra-compositor`.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum SettingsAction {
     SetTheme(GlassTheme),
     CycleQuality,
     SetFrost(f32),
+    SetWindowCornerRadius(f32),
+    SetCursorSize(u32),
     SetAppBlur(bool),
     SetAppBlurRadius(f32),
+    SetAutoThemeFromWallpaper(bool),
+    SetWallpaper(Option<String>),
     SetGapInner(i32),
     SetGapOuter(i32),
     SetDefaultRatio(f32),
@@ -100,19 +119,30 @@ pub enum SettingsAction {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsTab {
     Appearance = 0,
-    Layout = 1,
-    TopBar = 2,
-    NetworkAudio = 3,
-    System = 4,
+    Wallpaper = 1,
+    Layout = 2,
+    TopBar = 3,
+    NetworkAudio = 4,
+    System = 5,
 }
 
-const TABS: [(SettingsTab, &str); 5] = [
+const TABS: [(SettingsTab, &str); 6] = [
     (SettingsTab::Appearance, "Appearance"),
+    (SettingsTab::Wallpaper, "Wallpaper"),
     (SettingsTab::Layout, "Layout"),
     (SettingsTab::TopBar, "Top Bar"),
     (SettingsTab::NetworkAudio, "Network & Sound"),
     (SettingsTab::System, "System"),
 ];
+
+#[derive(Clone, Debug)]
+struct WallpaperEntry {
+    label: String,
+    /// `None` = built-in procedural Tahoe shader; `Some(abs_path)` = image file.
+    path: Option<String>,
+    /// Pre-formatted `"cover:<path>"` key for zero-allocation `UiCmd::Icon` emission.
+    thumb_key: Option<String>,
+}
 
 pub struct LiquidSettings {
     pub open: bool,
@@ -121,20 +151,30 @@ pub struct LiquidSettings {
     pointer: Vec2,
     hovered_tab: Option<usize>,
 
+    // Wallpaper gallery state (lazily scanned on first open / Refresh click).
+    wallpapers: Vec<WallpaperEntry>,
+    wallpapers_loaded: bool,
+    wallpaper_folder_label: String,
+    hovered_wp: Option<usize>,
+    wp_scroll: LiquidScrollArea,
+
     // Reusable native vitra-glass controls.
     close_btn: LiquidButton,
     theme_btns: [LiquidButton; 3],
     quality_btn: LiquidButton,
+    wp_refresh_btn: LiquidButton,
     save_btn: LiquidButton,
 
     frost_slider: LiquidSlider,
-    blur_radius_slider: LiquidSlider,
+    corner_slider: LiquidSlider,
+    cursor_slider: LiquidSlider,
     gap_inner_slider: LiquidSlider,
     gap_outer_slider: LiquidSlider,
     ratio_slider: LiquidSlider,
     vol_slider: LiquidSlider,
 
     app_blur_toggle: LiquidToggle,
+    auto_wp_theme_toggle: LiquidToggle,
     anim_toggle: LiquidToggle,
     bar_ws_toggle: LiquidToggle,
     bar_title_toggle: LiquidToggle,
@@ -157,17 +197,26 @@ impl LiquidSettings {
             presence: Spring::new(0.0),
             pointer: Vec2::ZERO,
             hovered_tab: None,
+            wallpapers: Vec::new(),
+            wallpapers_loaded: false,
+            wallpaper_folder_label: "~/Pictures/Wallpapers".into(),
+            hovered_wp: None,
+            wp_scroll: LiquidScrollArea::new(),
             close_btn: LiquidButton::new(),
             theme_btns: [LiquidButton::new(); 3],
             quality_btn: LiquidButton::new(),
+            wp_refresh_btn: LiquidButton::new(),
             save_btn: LiquidButton::new(),
             frost_slider: LiquidSlider::new(state.frost, dummy),
-            blur_radius_slider: LiquidSlider::new((state.app_blur_radius / 24.0).clamp(0.0, 1.0), dummy),
+            corner_slider: LiquidSlider::new((state.window_corner_radius / 24.0).clamp(0.0, 1.0), dummy),
+            cursor_slider: LiquidSlider::new(((state.cursor_size as f32 - 18.0) / 30.0).clamp(0.0, 1.0), dummy),
             gap_inner_slider: LiquidSlider::new((state.gap_inner as f32 / 32.0).clamp(0.0, 1.0), dummy),
             gap_outer_slider: LiquidSlider::new((state.gap_outer as f32 / 40.0).clamp(0.0, 1.0), dummy),
             ratio_slider: LiquidSlider::new(((state.default_ratio - 0.3) / 0.4).clamp(0.0, 1.0), dummy),
             vol_slider: LiquidSlider::new(initial_vol, dummy),
             app_blur_toggle: LiquidToggle::new(state.app_blur, 0.82).with_tint(LiquidToggle::APPLE_BLUE),
+            auto_wp_theme_toggle: LiquidToggle::new(state.auto_theme_from_wallpaper, 0.82)
+                .with_tint(LiquidToggle::APPLE_GREEN),
             anim_toggle: LiquidToggle::new(state.animate_windows, 0.82).with_tint(LiquidToggle::APPLE_GREEN),
             bar_ws_toggle: LiquidToggle::new(state.bar.show_workspaces, 0.82).with_tint(LiquidToggle::APPLE_BLUE),
             bar_title_toggle: LiquidToggle::new(state.bar.show_window_title, 0.82).with_tint(LiquidToggle::APPLE_BLUE),
@@ -195,12 +244,14 @@ impl LiquidSettings {
     #[inline]
     pub fn is_dragging(&self) -> bool {
         self.frost_slider.is_dragging()
-            || self.blur_radius_slider.is_dragging()
+            || self.corner_slider.is_dragging()
+            || self.cursor_slider.is_dragging()
             || self.gap_inner_slider.is_dragging()
             || self.gap_outer_slider.is_dragging()
             || self.ratio_slider.is_dragging()
             || self.vol_slider.is_dragging()
             || self.app_blur_toggle.is_dragging()
+            || self.auto_wp_theme_toggle.is_dragging()
             || self.anim_toggle.is_dragging()
             || self.bar_ws_toggle.is_dragging()
             || self.bar_title_toggle.is_dragging()
@@ -222,22 +273,51 @@ impl LiquidSettings {
         self.open = true;
     }
 
+    pub fn open_tab(&mut self, tab: SettingsTab) {
+        self.tab = tab;
+        self.open = true;
+    }
+
     pub fn close(&mut self) {
         self.open = false;
         self.close_btn.cancel();
         self.quality_btn.cancel();
+        self.wp_refresh_btn.cancel();
         self.save_btn.cancel();
         for b in &mut self.theme_btns {
             b.cancel();
         }
     }
 
+    fn ensure_wallpapers_loaded(&mut self, custom_dir: Option<&str>) {
+        if self.wallpapers_loaded {
+            return;
+        }
+        self.reload_wallpapers(custom_dir);
+    }
+
+    pub fn reload_wallpapers(&mut self, custom_dir: Option<&str>) {
+        let (list, folder_label) = scan_wallpaper_gallery(custom_dir);
+        self.wallpapers = list;
+        self.wallpaper_folder_label = folder_label;
+        self.wallpapers_loaded = true;
+        self.wp_scroll.reset();
+    }
+
     pub fn sync_external(&mut self, st: &SettingsState, sys: &SystemStatus, vol: f32, perf_on: bool) {
+        if self.tab == SettingsTab::Wallpaper {
+            self.ensure_wallpapers_loaded(st.wallpaper_dir.as_deref());
+        }
         if !self.frost_slider.is_dragging() {
             self.frost_slider.set_value_external(st.frost);
         }
-        if !self.blur_radius_slider.is_dragging() {
-            self.blur_radius_slider.set_value_external((st.app_blur_radius / 24.0).clamp(0.0, 1.0));
+        if !self.corner_slider.is_dragging() {
+            self.corner_slider
+                .set_value_external((st.window_corner_radius / 24.0).clamp(0.0, 1.0));
+        }
+        if !self.cursor_slider.is_dragging() {
+            self.cursor_slider
+                .set_value_external(((st.cursor_size as f32 - 18.0) / 30.0).clamp(0.0, 1.0));
         }
         if !self.gap_inner_slider.is_dragging() {
             self.gap_inner_slider.set_value_external((st.gap_inner as f32 / 32.0).clamp(0.0, 1.0));
@@ -252,6 +332,8 @@ impl LiquidSettings {
             self.vol_slider.set_value_external(vol);
         }
         self.app_blur_toggle.sync_external(st.app_blur);
+        self.auto_wp_theme_toggle
+            .sync_external(st.auto_theme_from_wallpaper);
         self.anim_toggle.sync_external(st.animate_windows);
         self.bar_ws_toggle.sync_external(st.bar.show_workspaces);
         self.bar_title_toggle.sync_external(st.bar.show_window_title);
@@ -266,8 +348,8 @@ impl LiquidSettings {
     }
 
     fn panel_rect(ow: f32, oh: f32) -> Rect {
-        let w = 660.0_f32.min(ow - 36.0);
-        let h = 456.0_f32.min(oh - 96.0);
+        let w = 688.0_f32.min(ow - 32.0);
+        let h = 508.0_f32.min(oh - 84.0);
         Rect::from_center_size(vec2(ow * 0.5, (oh * 0.5).max(h * 0.5 + 52.0)), vec2(w, h))
     }
 
@@ -277,7 +359,10 @@ impl LiquidSettings {
 
     fn tab_rect(p: Rect, idx: usize) -> Rect {
         let sb = Self::sidebar_rect(p);
-        Rect::from_min_size(vec2(sb.min.x + 8.0, sb.min.y + 46.0 + idx as f32 * 38.0), vec2(sb.width() - 16.0, 32.0))
+        Rect::from_min_size(
+            vec2(sb.min.x + 8.0, sb.min.y + 46.0 + idx as f32 * 38.0),
+            vec2(sb.width() - 16.0, 32.0),
+        )
     }
 
     fn content_rect(p: Rect) -> Rect {
@@ -292,8 +377,8 @@ impl LiquidSettings {
 
     fn row_rect(content: Rect, idx: usize) -> Rect {
         Rect::from_min_size(
-            vec2(content.min.x, content.min.y + 46.0 + idx as f32 * 52.0),
-            vec2(content.width(), 44.0),
+            vec2(content.min.x, content.min.y + 44.0 + idx as f32 * 50.0),
+            vec2(content.width(), 42.0),
         )
     }
 
@@ -303,7 +388,10 @@ impl LiquidSettings {
     }
 
     fn slider_in_row(row: Rect) -> Rect {
-        Rect::from_min_size(vec2(row.min.x + 150.0, row.center().y - 11.0), vec2((row.width() - 210.0).max(90.0), 22.0))
+        Rect::from_min_size(
+            vec2(row.min.x + 150.0, row.center().y - 11.0),
+            vec2((row.width() - 210.0).max(90.0), 22.0),
+        )
     }
 
     fn theme_btn_rect(row: Rect, idx: usize) -> Rect {
@@ -315,8 +403,61 @@ impl LiquidSettings {
         Rect::from_min_size(vec2(row.max.x - 112.0, row.center().y - 13.0), vec2(102.0, 26.0))
     }
 
+    fn wp_refresh_btn_rect(content: Rect) -> Rect {
+        Rect::from_min_size(vec2(content.max.x - 86.0, content.min.y + 96.0), vec2(86.0, 24.0))
+    }
+
+    fn wp_gallery_rect(content: Rect) -> Rect {
+        let top = content.min.y + 128.0;
+        let bottom = content.max.y - 44.0;
+        Rect::from_min_max(vec2(content.min.x, top), vec2(content.max.x, (bottom).max(top + 100.0)))
+    }
+
+    fn wp_card_metrics(gallery: Rect) -> (usize, f32, f32, f32) {
+        const COLS: usize = 3;
+        const GAP: f32 = 10.0;
+        let card_w = ((gallery.width() - 10.0 - GAP * (COLS as f32 - 1.0)) / COLS as f32).max(90.0);
+        let thumb_h = (card_w * 0.625).round(); // crisp 16:10 aspect
+        let card_h = thumb_h + 20.0;
+        (COLS, card_w, card_h, GAP)
+    }
+
+    fn wp_card_rect(&self, gallery: Rect, idx: usize) -> Rect {
+        let (cols, cw, ch, gap) = Self::wp_card_metrics(gallery);
+        let col = idx % cols;
+        let row = idx / cols;
+        let x = gallery.min.x + col as f32 * (cw + gap);
+        let y = gallery.min.y + row as f32 * (ch + gap) - self.wp_scroll.offset.value;
+        Rect::from_min_size(vec2(x, y), vec2(cw, ch))
+    }
+
+    fn wp_content_height(&self, gallery: Rect) -> f32 {
+        let (cols, _, ch, gap) = Self::wp_card_metrics(gallery);
+        let rows = self.wallpapers.len().div_ceil(cols);
+        if rows == 0 {
+            0.0
+        } else {
+            rows as f32 * ch + (rows.saturating_sub(1)) as f32 * gap
+        }
+    }
+
     fn save_btn_rect(content: Rect) -> Rect {
         Rect::from_min_size(vec2(content.max.x - 156.0, content.max.y - 34.0), vec2(156.0, 32.0))
+    }
+
+    pub fn on_scroll(&mut self, delta_y: f32, pos: Vec2, ow: f32, oh: f32) -> bool {
+        if !self.open || self.tab != SettingsTab::Wallpaper {
+            return false;
+        }
+        let p = Self::panel_rect(ow, oh);
+        let c = Self::content_rect(p);
+        let g = Self::wp_gallery_rect(c);
+        if !g.contains(pos) {
+            return false;
+        }
+        self.wp_scroll.set_bounds(self.wp_content_height(g), g.height());
+        self.wp_scroll.scroll_by(delta_y * 28.0);
+        true
     }
 
     pub fn tick(&mut self, ow: f32, oh: f32, dt: f32) -> bool {
@@ -340,8 +481,16 @@ impl LiquidSettings {
                 }
                 m |= self.quality_btn.tick(Self::quality_btn_rect(Self::row_rect(c, 1)), self.pointer, dt);
                 m |= self.frost_slider.tick(Self::slider_in_row(Self::row_rect(c, 2)), dt);
+                m |= self.corner_slider.tick(Self::slider_in_row(Self::row_rect(c, 3)), dt);
+                m |= self.cursor_slider.tick(Self::slider_in_row(Self::row_rect(c, 4)), dt);
                 m |= self.app_blur_toggle.tick(dt);
-                m |= self.blur_radius_slider.tick(Self::slider_in_row(Self::row_rect(c, 4)), dt);
+            }
+            SettingsTab::Wallpaper => {
+                m |= self.auto_wp_theme_toggle.tick(dt);
+                m |= self.wp_refresh_btn.tick(Self::wp_refresh_btn_rect(c), self.pointer, dt);
+                let g = Self::wp_gallery_rect(c);
+                self.wp_scroll.set_bounds(self.wp_content_height(g), g.height());
+                m |= self.wp_scroll.tick(dt);
             }
             SettingsTab::Layout => {
                 m |= self.gap_inner_slider.tick(Self::slider_in_row(Self::row_rect(c, 0)), dt);
@@ -398,12 +547,35 @@ impl LiquidSettings {
                 if d {
                     return (true, v.map(SettingsAction::SetFrost));
                 }
-                if self.app_blur_toggle.on_motion(pos, Self::toggle_in_row(Self::row_rect(c, 3), &self.app_blur_toggle)) {
+                let (d, v) = self.corner_slider.on_motion(pos, Self::slider_in_row(Self::row_rect(c, 3)));
+                if d {
+                    return (true, v.map(|x| SettingsAction::SetWindowCornerRadius((x * 24.0).round())));
+                }
+                let (d, v) = self.cursor_slider.on_motion(pos, Self::slider_in_row(Self::row_rect(c, 4)));
+                if d {
+                    return (true, v.map(|x| SettingsAction::SetCursorSize((18.0 + x * 30.0).round() as u32)));
+                }
+                if self.app_blur_toggle.on_motion(pos, Self::toggle_in_row(Self::row_rect(c, 5), &self.app_blur_toggle)) {
                     return (true, None);
                 }
-                let (d, v) = self.blur_radius_slider.on_motion(pos, Self::slider_in_row(Self::row_rect(c, 4)));
-                if d {
-                    return (true, v.map(|x| SettingsAction::SetAppBlurRadius((x * 24.0).round())));
+            }
+            SettingsTab::Wallpaper => {
+                dirty |= self.wp_refresh_btn.on_motion(pos, Self::wp_refresh_btn_rect(c));
+                if self.auto_wp_theme_toggle.on_motion(
+                    pos,
+                    Self::toggle_in_row(Self::row_rect(c, 0), &self.auto_wp_theme_toggle),
+                ) {
+                    return (true, None);
+                }
+                let g = Self::wp_gallery_rect(c);
+                let prev_wp = self.hovered_wp;
+                self.hovered_wp = if g.contains(pos) {
+                    (0..self.wallpapers.len()).find(|&i| self.wp_card_rect(g, i).contains(pos))
+                } else {
+                    None
+                };
+                if self.hovered_wp != prev_wp {
+                    dirty = true;
                 }
             }
             SettingsTab::Layout => {
@@ -494,6 +666,9 @@ impl LiquidSettings {
             for (idx, (tab, _)) in TABS.iter().enumerate() {
                 if Self::tab_rect(p, idx).contains(pos) {
                     self.tab = *tab;
+                    if *tab == SettingsTab::Wallpaper {
+                        self.ensure_wallpapers_loaded(None);
+                    }
                     return (true, None);
                 }
             }
@@ -517,14 +692,43 @@ impl LiquidSettings {
                 if fc {
                     return (true, fv.map(SettingsAction::SetFrost));
                 }
-                let r3 = Self::toggle_in_row(Self::row_rect(c, 3), &self.app_blur_toggle);
-                let (bc, bv) = self.app_blur_toggle.on_button(pressed, pos, r3);
+                let (cr_c, cr_v) = self.corner_slider.on_button(pressed, pos, Self::slider_in_row(Self::row_rect(c, 3)));
+                if cr_c {
+                    return (true, cr_v.map(|x| SettingsAction::SetWindowCornerRadius((x * 24.0).round())));
+                }
+                let (cu_c, cu_v) = self.cursor_slider.on_button(pressed, pos, Self::slider_in_row(Self::row_rect(c, 4)));
+                if cu_c {
+                    return (true, cu_v.map(|x| SettingsAction::SetCursorSize((18.0 + x * 30.0).round() as u32)));
+                }
+                let r5 = Self::toggle_in_row(Self::row_rect(c, 5), &self.app_blur_toggle);
+                let (bc, bv) = self.app_blur_toggle.on_button(pressed, pos, r5);
                 if bc {
                     return (true, bv.map(SettingsAction::SetAppBlur));
                 }
-                let (rc, rv) = self.blur_radius_slider.on_button(pressed, pos, Self::slider_in_row(Self::row_rect(c, 4)));
+            }
+            SettingsTab::Wallpaper => {
+                let r0 = Self::toggle_in_row(Self::row_rect(c, 0), &self.auto_wp_theme_toggle);
+                let (tc, tv) = self.auto_wp_theme_toggle.on_button(pressed, pos, r0);
+                if tc {
+                    return (true, tv.map(SettingsAction::SetAutoThemeFromWallpaper));
+                }
+                let (rc, rclick) = self.wp_refresh_btn.on_button(pressed, pos, Self::wp_refresh_btn_rect(c));
                 if rc {
-                    return (true, rv.map(|x| SettingsAction::SetAppBlurRadius((x * 24.0).round())));
+                    if rclick {
+                        self.reload_wallpapers(None);
+                    }
+                    return (true, None);
+                }
+                if pressed {
+                    let g = Self::wp_gallery_rect(c);
+                    if g.contains(pos) {
+                        for idx in 0..self.wallpapers.len() {
+                            if self.wp_card_rect(g, idx).contains(pos) {
+                                let chosen = self.wallpapers[idx].path.clone();
+                                return (true, Some(SettingsAction::SetWallpaper(chosen)));
+                            }
+                        }
+                    }
                 }
             }
             SettingsTab::Layout => {
@@ -743,8 +947,8 @@ impl LiquidSettings {
         self.close_btn.emit(
             Self::close_btn_rect(base_r),
             Corner::Capsule,
-            "x",
-            12.0,
+            "×",
+            13.0,
             ButtonKind::Glass,
             darkness,
             p,
@@ -818,19 +1022,151 @@ impl LiquidSettings {
                 });
 
                 let r3 = Self::row_rect(c, 3);
-                draw_row_bg(r3, "App Window Blur", base_ui);
-                self.app_blur_toggle.emit(Self::toggle_in_row(r3, &self.app_blur_toggle), darkness, p, base_ui, lens_glass);
+                draw_row_bg(r3, "Window Corners", base_ui);
+                self.corner_slider.emit(Self::slider_in_row(r3), darkness, base_ui, lens_glass);
+                base_ui.push(UiCmd::Text {
+                    text: format!("{}px", st.window_corner_radius.round() as i32).into(),
+                    pos: vec2(r3.max.x - 12.0, r3.center().y),
+                    size: 11.5,
+                    color: ink(0.75),
+                    align: TextAlign::Right,
+                });
 
                 let r4 = Self::row_rect(c, 4);
-                draw_row_bg(r4, "App Blur Radius", base_ui);
-                self.blur_radius_slider.emit(Self::slider_in_row(r4), darkness, base_ui, lens_glass);
+                draw_row_bg(r4, "Cursor Size", base_ui);
+                self.cursor_slider.emit(Self::slider_in_row(r4), darkness, base_ui, lens_glass);
                 base_ui.push(UiCmd::Text {
-                    text: format!("{}px", st.app_blur_radius.round() as i32).into(),
+                    text: format!("{}px", st.cursor_size).into(),
                     pos: vec2(r4.max.x - 12.0, r4.center().y),
                     size: 11.5,
                     color: ink(0.75),
                     align: TextAlign::Right,
                 });
+
+                let r5 = Self::row_rect(c, 5);
+                draw_row_bg(r5, "App Window Blur", base_ui);
+                self.app_blur_toggle.emit(
+                    Self::toggle_in_row(r5, &self.app_blur_toggle),
+                    darkness,
+                    p,
+                    base_ui,
+                    lens_glass,
+                );
+            }
+            SettingsTab::Wallpaper => {
+                let r0 = Self::row_rect(c, 0);
+                draw_row_bg(r0, "Match Theme to Wallpaper", base_ui);
+                self.auto_wp_theme_toggle.emit(
+                    Self::toggle_in_row(r0, &self.auto_wp_theme_toggle),
+                    darkness,
+                    p,
+                    base_ui,
+                    lens_glass,
+                );
+
+                // Folder header + Refresh button.
+                let count = self.wallpapers.len().saturating_sub(1);
+                base_ui.push(UiCmd::Text {
+                    text: format!("{}  ·  {count} images", self.wallpaper_folder_label).into(),
+                    pos: vec2(c.min.x + 2.0, c.min.y + 108.0),
+                    size: 11.5,
+                    color: ink(0.68),
+                    align: TextAlign::Left,
+                });
+                self.wp_refresh_btn.emit(
+                    Self::wp_refresh_btn_rect(c),
+                    Corner::Capsule,
+                    "Refresh",
+                    11.0,
+                    ButtonKind::Glass,
+                    darkness,
+                    p,
+                    base_ui,
+                );
+
+                // Scrollable 3-column thumbnail gallery.
+                let g = Self::wp_gallery_rect(c);
+                for (idx, wp) in self.wallpapers.iter().enumerate() {
+                    let card = self.wp_card_rect(g, idx);
+                    // Only emit cards fully inside the visible gallery viewport.
+                    if card.min.y < g.min.y - 4.0 || card.max.y > g.max.y + 4.0 {
+                        continue;
+                    }
+                    let is_active = match (&st.active_wallpaper, &wp.path) {
+                        (None, None) => true,
+                        (Some(a), Some(b)) => a == b,
+                        _ => false,
+                    };
+                    let is_hov = self.hovered_wp == Some(idx);
+                    let thumb_h = card.height() - 20.0;
+                    let thumb_r = Rect::from_min_size(card.min, vec2(card.width(), thumb_h));
+
+                    // Card backing.
+                    base_ui.push(UiCmd::Rect {
+                        rect: card.expand(2.0),
+                        corner: Corner::Radius(12.0),
+                        color: if is_active {
+                            Color::rgba(0.18, 0.56, 1.0, lerp(0.28, 0.24, darkness) * p)
+                        } else if is_hov {
+                            Color::rgba(1.0, 1.0, 1.0, lerp(0.32, 0.12, darkness) * p)
+                        } else {
+                            Color::rgba(1.0, 1.0, 1.0, lerp(0.18, 0.05, darkness) * p)
+                        },
+                        color2: None,
+                        gradient_dir: Vec2::ZERO,
+                        stroke: 0.0,
+                        soft: 0.0,
+                    });
+
+                    // Thumbnail image (procedural Tahoe gradient for idx 0, live cover thumbnail for image files).
+                    if let Some(ref key) = wp.thumb_key {
+                        let initial = wp.label.chars().next().unwrap_or('W').to_ascii_uppercase();
+                        base_ui.push(UiCmd::Icon {
+                            name: key.clone().into(),
+                            rect: thumb_r,
+                            corner: Corner::Radius(9.0),
+                            alpha: p,
+                            fallback_color: Color::rgba(0.16, 0.30, 0.48, 0.85 * p),
+                            fallback_initial: initial,
+                        });
+                    } else {
+                        // Built-in procedural Tahoe miniature preview!
+                        base_ui.push(UiCmd::Rect {
+                            rect: thumb_r,
+                            corner: Corner::Radius(9.0),
+                            color: Color::rgba(0.10, 0.26, 0.48, 0.96 * p),
+                            color2: Some(Color::rgba(0.84, 0.44, 0.34, 0.94 * p)),
+                            gradient_dir: vec2(0.8, 0.6),
+                            stroke: 0.0,
+                            soft: 0.0,
+                        });
+                    }
+
+                    // Active selection blue glass ring.
+                    if is_active {
+                        base_ui.push(UiCmd::Rect {
+                            rect: thumb_r.expand(1.5),
+                            corner: Corner::Radius(10.0),
+                            color: Color::rgba(0.24, 0.62, 1.0, 0.95 * p),
+                            color2: None,
+                            gradient_dir: Vec2::ZERO,
+                            stroke: 2.2,
+                            soft: 0.0,
+                        });
+                    }
+
+                    // Truncated filename caption.
+                    base_ui.push(UiCmd::Text {
+                        text: truncate_label(&wp.label, 17).into(),
+                        pos: vec2(card.center().x, thumb_r.max.y + 10.0),
+                        size: 10.5,
+                        color: ink(if is_active { 0.98 } else { 0.78 }),
+                        align: TextAlign::Center,
+                    });
+                }
+
+                self.wp_scroll
+                    .emit_scrollbar(g, self.wp_content_height(g), darkness, p, base_ui);
             }
             SettingsTab::Layout => {
                 let r0 = Self::row_rect(c, 0);
@@ -971,5 +1307,118 @@ impl LiquidSettings {
             p,
             base_ui,
         );
+    }
+}
+
+/// Scans standard & user wallpaper folders (following symlinks, 2 levels deep) for
+/// PNG/JPEG/WebP wallpapers, prepending the built-in procedural Tahoe shader entry.
+fn scan_wallpaper_gallery(custom_dir: Option<&str>) -> (Vec<WallpaperEntry>, String) {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let mut dirs: Vec<(PathBuf, String)> = Vec::new();
+    if let Some(d) = custom_dir.filter(|s| !s.trim().is_empty()) {
+        let expanded = if let Some(rest) = d.strip_prefix("~/") {
+            PathBuf::from(format!("{home}/{rest}"))
+        } else {
+            PathBuf::from(d)
+        };
+        dirs.push((expanded, d.to_string()));
+    }
+    dirs.push((PathBuf::from(format!("{home}/Pictures/Wallpapers")), "~/Pictures/Wallpapers".into()));
+    dirs.push((PathBuf::from(format!("{home}/Pictures/wallpapers")), "~/Pictures/wallpapers".into()));
+    dirs.push((PathBuf::from(format!("{home}/.local/share/wallpapers")), "~/.local/share/wallpapers".into()));
+    dirs.push((PathBuf::from("/usr/share/backgrounds"), "/usr/share/backgrounds".into()));
+    dirs.push((PathBuf::from("/usr/share/wallpapers"), "/usr/share/wallpapers".into()));
+
+    let mut out = vec![WallpaperEntry {
+        label: "Tahoe (Built-in)".into(),
+        path: None,
+        thumb_key: None,
+    }];
+    let mut seen = HashSet::new();
+    let mut active_label = String::from("~/Pictures/Wallpapers");
+    let mut found_primary = false;
+
+    for (dir, label) in dirs {
+        if !dir.is_dir() {
+            continue;
+        }
+        let before = out.len();
+        collect_images_in_dir(&dir, 0, &mut seen, &mut out);
+        if !found_primary && out.len() > before {
+            active_label = label;
+            found_primary = true;
+            // If the user has a dedicated wallpaper folder with images, prioritize showing
+            // their own collection cleanly without cluttering with system stock dirs.
+            if out.len() >= 12 {
+                break;
+            }
+        }
+        if out.len() >= 60 {
+            break;
+        }
+    }
+
+    // Sort user images alphabetically after the built-in Tahoe entry.
+    if out.len() > 2 {
+        out[1..].sort_by(|a, b| a.label.to_ascii_lowercase().cmp(&b.label.to_ascii_lowercase()));
+    }
+    (out, active_label)
+}
+
+fn collect_images_in_dir(
+    dir: &Path,
+    depth: usize,
+    seen: &mut HashSet<PathBuf>,
+    out: &mut Vec<WallpaperEntry>,
+) {
+    if depth > 2 || out.len() >= 60 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+
+    for p in paths {
+        if out.len() >= 60 {
+            break;
+        }
+        if p.is_dir() {
+            collect_images_in_dir(&p, depth + 1, seen, out);
+            continue;
+        }
+        let ext = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp") {
+            continue;
+        }
+        let canonical = p.canonicalize().unwrap_or_else(|_| p.clone());
+        if !seen.insert(canonical) {
+            continue;
+        }
+        let label = p
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Wallpaper")
+            .to_string();
+        let path_str = p.to_string_lossy().into_owned();
+        let thumb_key = format!("cover:{path_str}");
+        out.push(WallpaperEntry {
+            label,
+            path: Some(path_str),
+            thumb_key: Some(thumb_key),
+        });
+    }
+}
+
+fn truncate_label(s: &str, max_chars: usize) -> String {
+    let mut iter = s.chars();
+    let head: String = iter.by_ref().take(max_chars).collect();
+    if iter.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
     }
 }

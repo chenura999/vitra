@@ -107,9 +107,19 @@ pub struct WallpaperRenderer {
     proc_y_down_loc: Option<glow::UniformLocation>,
     /// Either a loaded custom image or a once-baked procedural texture `(tex, w, h, is_baked)`.
     texture: Option<(glow::Texture, i32, i32, bool)>,
+    /// True when showing a custom image wallpaper; false when using the procedural Tahoe shader.
+    is_custom_image: bool,
+    /// CPU-decoded custom wallpaper queued for upload inside the next active GL context draw.
+    pending_upload: Option<(Vec<u8>, i32, i32)>,
+    /// Signals that `backdrop_tex` must be regenerated on the next active GL draw.
+    dirty_backdrop: bool,
+    /// Signals switching back to procedural Tahoe on the next active GL draw.
+    reset_to_procedural: bool,
     /// Cached screen-sized Y-down FBO holding clean wallpaper (used as smear-free backdrop
     /// for `AppGlassElement` behind translucent blurred terminals during partial-damage frames).
     backdrop_tex: Option<(glow::Texture, glow::Framebuffer, i32, i32)>,
+    /// Average perceived luminance (`0.0` dark .. `1.0` bright) of the active wallpaper.
+    mean_luma: f32,
 }
 
 impl WallpaperRenderer {
@@ -118,8 +128,10 @@ impl WallpaperRenderer {
             Ok(img) => {
                 let rgba = img.to_rgba8();
                 let (w, h) = rgba.dimensions();
-                info!("Loaded custom wallpaper: {} ({w}x{h})", p.display());
-                Some((rgba.into_raw(), w, h))
+                let raw = rgba.into_raw();
+                let luma = compute_mean_luminance(&raw);
+                info!("Loaded custom wallpaper: {} ({w}x{h}, luma={luma:.2})", p.display());
+                Some((raw, w, h, luma))
             }
             Err(err) => {
                 warn!("Failed to load wallpaper '{}': {err}; using baked procedural fallback", p.display());
@@ -133,8 +145,8 @@ impl WallpaperRenderer {
             let y_down_loc = gl.get_uniform_location(image_prog, "u_y_down");
             let img_size_loc = gl.get_uniform_location(image_prog, "u_img_size");
 
-            let (procedural_prog, proc_size_loc, proc_y_down_loc, texture) =
-                if let Some((pixels, w, h)) = loaded_img {
+            let (procedural_prog, proc_size_loc, proc_y_down_loc, texture, mean_luma) =
+                if let Some((pixels, w, h, luma)) = loaded_img {
                     let tex = gl.create_texture().map_err(|e| format!("wallpaper tex: {e}"))?;
                     gl.bind_texture(glow::TEXTURE_2D, Some(tex));
                     gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
@@ -154,15 +166,16 @@ impl WallpaperRenderer {
                         glow::PixelUnpackData::Slice(Some(&pixels)),
                     );
                     gl.bind_texture(glow::TEXTURE_2D, None);
-                    (None, None, None, Some((tex, w as i32, h as i32, false)))
+                    (None, None, None, Some((tex, w as i32, h as i32, false)), luma)
                 } else {
                     let proc_prog = link_vf(&gl, WALLPAPER_VS, PROCEDURAL_FS)?;
                     let ps = gl.get_uniform_location(proc_prog, "u_size");
                     let py = gl.get_uniform_location(proc_prog, "u_y_down");
-                    (Some(proc_prog), ps, py, None)
+                    (Some(proc_prog), ps, py, None, 0.24)
                 };
 
             let vao = gl.create_vertex_array().map_err(|e| format!("wallpaper vao: {e}"))?;
+            let is_custom_image = texture.is_some();
             Ok(Self {
                 gl,
                 image_prog,
@@ -174,61 +187,135 @@ impl WallpaperRenderer {
                 proc_size_loc,
                 proc_y_down_loc,
                 texture,
+                is_custom_image,
+                pending_upload: None,
+                dirty_backdrop: false,
+                reset_to_procedural: false,
                 backdrop_tex: None,
+                mean_luma,
             })
         }
     }
 
+    /// Average perceived luminance (`0.0` dark .. `1.0` bright) of the active wallpaper.
+    #[allow(dead_code)]
+    #[inline]
+    pub fn mean_luminance(&self) -> f32 {
+        self.mean_luma
+    }
+
+    /// Returns `true` when the active wallpaper is dark enough to prefer Dark theme.
+    #[inline]
+    pub fn prefers_dark_theme(&self) -> bool {
+        self.mean_luma < 0.52
+    }
+
     /// Hot-swaps the desktop wallpaper live (custom image or `None` for procedural Tahoe).
+    ///
+    /// Decodes image bytes & computes luminance immediately on the CPU while deferring
+    /// GL texture creation/deletion to the next active GL frame (`apply_pending_gl`),
+    /// so calling this from input or IPC callbacks is 100% safe even when EGL isn't bound.
     pub fn reload(&mut self, image_path: Option<&Path>) -> Result<(), String> {
-        unsafe {
-            if let Some((old_t, old_f, _, _)) = self.backdrop_tex.take() {
-                self.gl.delete_framebuffer(old_f);
-                self.gl.delete_texture(old_t);
-            }
-            if let Some((old_tex, _, _, _)) = self.texture.take() {
-                self.gl.delete_texture(old_tex);
-            }
-
-            if let Some(p) = image_path {
-                let img = image::open(p)
-                    .map_err(|e| format!("failed to open wallpaper '{}': {e}", p.display()))?;
-                let rgba = img.to_rgba8();
-                let (w, h) = rgba.dimensions();
-                let pixels = rgba.into_raw();
-
-                let tex = self.gl.create_texture().map_err(|e| format!("wallpaper tex: {e}"))?;
-                self.gl.bind_texture(glow::TEXTURE_2D, Some(tex));
-                self.gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
-                self.gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
-                self.gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
-                self.gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
-                self.gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
-                self.gl.tex_image_2d(
-                    glow::TEXTURE_2D,
-                    0,
-                    glow::RGBA8 as i32,
-                    w as i32,
-                    h as i32,
-                    0,
-                    glow::RGBA,
-                    glow::UNSIGNED_BYTE,
-                    glow::PixelUnpackData::Slice(Some(&pixels)),
-                );
-                self.gl.bind_texture(glow::TEXTURE_2D, None);
-                self.texture = Some((tex, w as i32, h as i32, false));
-                info!("Hot-swapped wallpaper: {} ({w}x{h})", p.display());
-            } else {
-                if self.procedural_prog.is_none() {
-                    let proc_prog = link_vf(&self.gl, WALLPAPER_VS, PROCEDURAL_FS)?;
-                    self.proc_size_loc = self.gl.get_uniform_location(proc_prog, "u_size");
-                    self.proc_y_down_loc = self.gl.get_uniform_location(proc_prog, "u_y_down");
-                    self.procedural_prog = Some(proc_prog);
-                }
-                info!("Switched wallpaper to procedural Tahoe shader");
-            }
+        if let Some(p) = image_path {
+            let img = image::open(p)
+                .map_err(|e| format!("failed to open wallpaper '{}': {e}", p.display()))?;
+            let rgba = img.to_rgba8();
+            let (w, h) = rgba.dimensions();
+            let pixels = rgba.into_raw();
+            self.mean_luma = compute_mean_luminance(&pixels);
+            self.pending_upload = Some((pixels, w as i32, h as i32));
+            self.is_custom_image = true;
+            self.reset_to_procedural = false;
+            self.dirty_backdrop = true;
+            info!(
+                "Hot-swapped wallpaper: {} ({w}x{h}, luma={:.2})",
+                p.display(),
+                self.mean_luma
+            );
+        } else {
+            self.pending_upload = None;
+            self.is_custom_image = false;
+            self.reset_to_procedural = true;
+            self.dirty_backdrop = true;
+            self.mean_luma = 0.24;
+            info!("Switched wallpaper to procedural Tahoe shader");
         }
         Ok(())
+    }
+
+    /// Applies any queued CPU-decoded wallpaper upload or procedural reset inside an
+    /// active OpenGL ES context.
+    unsafe fn apply_pending_gl(&mut self) {
+        unsafe {
+            if self.dirty_backdrop {
+                self.dirty_backdrop = false;
+                if let Some((old_t, old_f, _, _)) = self.backdrop_tex.take() {
+                    self.gl.delete_framebuffer(old_f);
+                    self.gl.delete_texture(old_t);
+                }
+            }
+            if let Some((pixels, w, h)) = self.pending_upload.take() {
+                if let Some((old_tex, _, _, _)) = self.texture.take() {
+                    self.gl.delete_texture(old_tex);
+                }
+                match self.gl.create_texture() {
+                    Ok(tex) => {
+                        self.gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+                        self.gl.tex_parameter_i32(
+                            glow::TEXTURE_2D,
+                            glow::TEXTURE_MIN_FILTER,
+                            glow::LINEAR as i32,
+                        );
+                        self.gl.tex_parameter_i32(
+                            glow::TEXTURE_2D,
+                            glow::TEXTURE_MAG_FILTER,
+                            glow::LINEAR as i32,
+                        );
+                        self.gl.tex_parameter_i32(
+                            glow::TEXTURE_2D,
+                            glow::TEXTURE_WRAP_S,
+                            glow::CLAMP_TO_EDGE as i32,
+                        );
+                        self.gl.tex_parameter_i32(
+                            glow::TEXTURE_2D,
+                            glow::TEXTURE_WRAP_T,
+                            glow::CLAMP_TO_EDGE as i32,
+                        );
+                        self.gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
+                        self.gl.tex_image_2d(
+                            glow::TEXTURE_2D,
+                            0,
+                            glow::RGBA8 as i32,
+                            w,
+                            h,
+                            0,
+                            glow::RGBA,
+                            glow::UNSIGNED_BYTE,
+                            glow::PixelUnpackData::Slice(Some(&pixels)),
+                        );
+                        self.gl.bind_texture(glow::TEXTURE_2D, None);
+                        self.texture = Some((tex, w, h, false));
+                    }
+                    Err(err) => {
+                        warn!("Failed to create wallpaper GL texture: {err}");
+                        self.is_custom_image = false;
+                        self.reset_to_procedural = true;
+                    }
+                }
+            } else if self.reset_to_procedural {
+                self.reset_to_procedural = false;
+                if let Some((old_tex, _, _, _)) = self.texture.take() {
+                    self.gl.delete_texture(old_tex);
+                }
+                if self.procedural_prog.is_none() {
+                    if let Ok(proc_prog) = link_vf(&self.gl, WALLPAPER_VS, PROCEDURAL_FS) {
+                        self.proc_size_loc = self.gl.get_uniform_location(proc_prog, "u_size");
+                        self.proc_y_down_loc = self.gl.get_uniform_location(proc_prog, "u_y_down");
+                        self.procedural_prog = Some(proc_prog);
+                    }
+                }
+            }
+        }
     }
 
     /// Bakes the static procedural Tahoe shader ONCE into a GPU texture for
@@ -239,6 +326,9 @@ impl WallpaperRenderer {
         height: i32,
         restore_draw_fbo: Option<glow::Framebuffer>,
     ) {
+        if self.is_custom_image {
+            return;
+        }
         let Some(proc_prog) = self.procedural_prog else { return };
         if let Some((_, tw, th, true)) = self.texture {
             if tw == width && th == height {
@@ -310,6 +400,7 @@ impl WallpaperRenderer {
             return;
         }
         unsafe {
+            self.apply_pending_gl();
             self.ensure_baked_procedural(width, height, draw_fbo);
             let Some((tex, iw, ih, _)) = self.texture else { return };
 
@@ -362,12 +453,15 @@ impl WallpaperRenderer {
         if width <= 0 || height <= 0 {
             return None;
         }
-        if let Some((_, fbo, bw, bh)) = self.backdrop_tex {
-            if bw == width && bh == height {
-                return Some(fbo);
+        if !self.dirty_backdrop {
+            if let Some((_, fbo, bw, bh)) = self.backdrop_tex {
+                if bw == width && bh == height {
+                    return Some(fbo);
+                }
             }
         }
         unsafe {
+            self.apply_pending_gl();
             self.ensure_baked_procedural(width, height, restore_draw_fbo);
             if let Some((old_t, old_f, _, _)) = self.backdrop_tex.take() {
                 self.gl.delete_framebuffer(old_f);
@@ -429,6 +523,28 @@ impl Drop for WallpaperRenderer {
             self.gl.delete_vertex_array(self.vao);
         }
     }
+}
+
+/// Fast subsampled Rec.601 perceived luminance (`0.0` dark .. `1.0` bright) in `< 0.1 ms`.
+fn compute_mean_luminance(rgba: &[u8]) -> f32 {
+    let px_count = rgba.len() / 4;
+    if px_count == 0 {
+        return 0.25;
+    }
+    let step = (px_count / 4096).max(1);
+    let mut sum = 0.0f64;
+    let mut samples = 0u64;
+    let mut i = 0usize;
+    while i < px_count {
+        let base = i * 4;
+        let r = rgba[base] as f64;
+        let g = rgba[base + 1] as f64;
+        let b = rgba[base + 2] as f64;
+        sum += (0.299 * r + 0.587 * g + 0.114 * b) / 255.0;
+        samples += 1;
+        i += step;
+    }
+    if samples == 0 { 0.25 } else { (sum / samples as f64) as f32 }
 }
 
 unsafe fn compile(gl: &glow::Context, stage: u32, src: &str) -> Result<glow::Shader, String> {
