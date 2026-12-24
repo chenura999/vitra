@@ -20,11 +20,13 @@ use smithay::{
         drm::{DrmDeviceFd, DrmNode},
         renderer::{glow::GlowRenderer, sync::Fence},
     },
-    delegate_compositor, delegate_cursor_shape, delegate_data_device, delegate_dmabuf,
-    delegate_drm_syncobj, delegate_fractional_scale, delegate_layer_shell, delegate_output,
-    delegate_pointer_constraints, delegate_primary_selection, delegate_relative_pointer,
-    delegate_seat, delegate_session_lock, delegate_shm, delegate_viewporter,
-    delegate_xdg_activation, delegate_xdg_decoration, delegate_xdg_shell, delegate_xwayland_shell,
+    delegate_compositor, delegate_cursor_shape, delegate_data_control, delegate_data_device,
+    delegate_dmabuf, delegate_drm_syncobj, delegate_ext_data_control, delegate_fractional_scale,
+    delegate_idle_inhibit, delegate_keyboard_shortcuts_inhibit, delegate_layer_shell,
+    delegate_output, delegate_pointer_constraints, delegate_pointer_gestures,
+    delegate_primary_selection, delegate_relative_pointer, delegate_seat, delegate_session_lock,
+    delegate_shm, delegate_viewporter, delegate_xdg_activation, delegate_xdg_decoration,
+    delegate_xdg_shell, delegate_xwayland_shell,
     desktop::{
         LayerSurface as DesktopLayerSurface, PopupKeyboardGrab, PopupKind, PopupManager,
         PopupPointerGrab, PopupUngrabStrategy, Space, Window, find_popup_root_surface,
@@ -47,7 +49,7 @@ use smithay::{
             protocol::{wl_buffer, wl_output, wl_seat, wl_surface::WlSurface},
         },
     },
-    utils::{IsAlive, Logical, Point, Rectangle, SERIAL_COUNTER, Serial},
+    utils::{IsAlive, Logical, Point, Rectangle, SERIAL_COUNTER, Serial, Size},
     wayland::{
         buffer::BufferHandler,
         compositor::{
@@ -63,6 +65,12 @@ use smithay::{
             DrmSyncPointSource, DrmSyncobjCachedState, DrmSyncobjHandler, DrmSyncobjState,
             supports_syncobj_eventfd,
         },
+        idle_inhibit::{IdleInhibitHandler, IdleInhibitManagerState},
+        keyboard_shortcuts_inhibit::{
+            KeyboardShortcutsInhibitHandler, KeyboardShortcutsInhibitState,
+            KeyboardShortcutsInhibitor, KeyboardShortcutsInhibitorSeat,
+        },
+        pointer_gestures::PointerGesturesState,
         fractional_scale::{
             FractionalScaleHandler, FractionalScaleManagerState, with_fractional_scale,
         },
@@ -76,7 +84,15 @@ use smithay::{
             data_device::{
                 ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, ServerDndGrabHandler,
             },
+            ext_data_control::{
+                DataControlHandler as ExtDataControlHandler,
+                DataControlState as ExtDataControlState,
+            },
             primary_selection::{PrimarySelectionHandler, PrimarySelectionState},
+            wlr_data_control::{
+                DataControlHandler as WlrDataControlHandler,
+                DataControlState as WlrDataControlState,
+            },
         },
         session_lock::{
             LockSurface, SessionLockHandler, SessionLockManagerState, SessionLocker,
@@ -119,8 +135,15 @@ impl ClientData for ClientState {
     fn disconnected(&self, _client_id: ClientId, _reason: DisconnectReason) {}
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowDragKind {
+    Move,
+    Resize { initial_size: Size<i32, Logical> },
+}
+
 pub struct WindowDrag {
     pub id: WindowId,
+    pub kind: WindowDragKind,
     pub initial_window_loc: Point<i32, Logical>,
     pub initial_pointer_loc: Point<f64, Logical>,
 }
@@ -166,6 +189,16 @@ pub struct VitraState {
     pub seat_state: SeatState<Self>,
     pub data_device_state: DataDeviceState,
     pub primary_selection_state: PrimarySelectionState,
+    pub wlr_data_control_state: WlrDataControlState,
+    pub ext_data_control_state: ExtDataControlState,
+    pub keyboard_shortcuts_inhibit_state: KeyboardShortcutsInhibitState,
+    #[allow(dead_code)]
+    pub idle_inhibit_state: IdleInhibitManagerState,
+    #[allow(dead_code)]
+    pub pointer_gestures_state: PointerGesturesState,
+    pub idle_inhibitors: HashSet<ObjectId>,
+    pub input_config_dirty: bool,
+    pub gamma_dirty: bool,
     pub xdg_activation_state: XdgActivationState,
     #[allow(dead_code)]
     pub viewporter_state: ViewporterState,
@@ -274,6 +307,20 @@ impl VitraState {
         let output_manager_state = OutputManagerState::new_with_xdg_output::<Self>(&display_handle);
         let data_device_state = DataDeviceState::new::<Self>(&display_handle);
         let primary_selection_state = PrimarySelectionState::new::<Self>(&display_handle);
+        let wlr_data_control_state = WlrDataControlState::new::<Self, _>(
+            &display_handle,
+            Some(&primary_selection_state),
+            |_| true,
+        );
+        let ext_data_control_state = ExtDataControlState::new::<Self, _>(
+            &display_handle,
+            Some(&primary_selection_state),
+            |_| true,
+        );
+        let keyboard_shortcuts_inhibit_state =
+            KeyboardShortcutsInhibitState::new::<Self>(&display_handle);
+        let idle_inhibit_state = IdleInhibitManagerState::new::<Self>(&display_handle);
+        let pointer_gestures_state = PointerGesturesState::new::<Self>(&display_handle);
         let xdg_activation_state = XdgActivationState::new::<Self>(&display_handle);
         let viewporter_state = ViewporterState::new::<Self>(&display_handle);
         let fractional_scale_state = FractionalScaleManagerState::new::<Self>(&display_handle);
@@ -292,7 +339,14 @@ impl VitraState {
 
         let mut seat_state = SeatState::new();
         let mut seat = seat_state.new_wl_seat(&display_handle, "vitra-seat0");
-        seat.add_keyboard(XkbConfig::default(), 250, 30)
+        let xkb_layout = config.input.xkb_layout.clone();
+        let repeat_rate = config.input.repeat_rate.clamp(15, 60);
+        let repeat_delay = config.input.repeat_delay.clamp(150, 600);
+        let xkb = XkbConfig {
+            layout: xkb_layout.as_str(),
+            ..XkbConfig::default()
+        };
+        seat.add_keyboard(xkb, repeat_delay, repeat_rate)
             .expect("failed to initialize XKB keyboard");
         seat.add_pointer();
 
@@ -316,6 +370,14 @@ impl VitraState {
             seat_state,
             data_device_state,
             primary_selection_state,
+            wlr_data_control_state,
+            ext_data_control_state,
+            keyboard_shortcuts_inhibit_state,
+            idle_inhibit_state,
+            pointer_gestures_state,
+            idle_inhibitors: HashSet::new(),
+            input_config_dirty: true,
+            gamma_dirty: true,
             xdg_activation_state,
             viewporter_state,
             fractional_scale_state,
@@ -424,10 +486,20 @@ impl VitraState {
         )
     }
 
-    /// Maps an additional connected DRM monitor into `Space` at logical `(x_offset, 0)`.
-    pub fn add_secondary_output(&mut self, output: Output, x_offset: i32) {
-        self.space.map_output(&output, (x_offset, 0));
+    /// Maps an additional connected DRM monitor into `Space` at its logical `origin`.
+    pub fn add_secondary_output(&mut self, output: Output, origin: Point<i32, Logical>) {
+        self.space.map_output(&output, origin);
         self.outputs.push(output);
+    }
+
+    /// Cleanly removes an unplugged secondary monitor from `Space` and `outputs`.
+    pub fn remove_secondary_output(&mut self, output: &Output) {
+        if self.outputs.len() <= 1 || &self.outputs[0] == output {
+            return;
+        }
+        self.space.unmap_output(output);
+        self.outputs.retain(|o| o != output);
+        self.needs_redraw = true;
     }
 
     /// Combined logical `(width, height)` bounding box across all connected outputs.
@@ -1178,6 +1250,57 @@ impl VitraState {
         }
     }
 
+    /// Returns `true` when any client (e.g. fullscreen video/game) holds a `zwp_idle_inhibitor_v1`.
+    #[allow(dead_code)]
+    #[inline]
+    pub fn is_idle_inhibited(&self) -> bool {
+        !self.idle_inhibitors.is_empty()
+    }
+
+    /// Returns `true` when the currently keyboard-focused surface has an active
+    /// `zwp_keyboard_shortcuts_inhibitor_v1` (e.g. QEMU/VirtualBox/Sunshine/game).
+    pub fn shortcuts_inhibited_for_focused(&self) -> bool {
+        let Some(kb) = self.seat.get_keyboard() else {
+            return false;
+        };
+        let Some(surf) = kb.current_focus() else {
+            return false;
+        };
+        self.seat
+            .keyboard_shortcuts_inhibitor_for_surface(&surf)
+            .is_some_and(|inh| inh.is_active())
+    }
+
+    /// Propagates Vitra's Wayland/XWayland/IPC environment to `dbus` and `systemd --user`
+    /// on a background thread so portals, polkit agents, and user services work seamlessly.
+    pub fn export_session_environment(&self) {
+        let wd = self.socket_name.clone();
+        let x11 = self.xwayland_display.clone();
+        let ipc = self.ipc_socket_path.clone();
+        let ui = self.ui_socket_path.clone();
+        std::thread::spawn(move || {
+            let mut cmd = Command::new("dbus-update-activation-environment");
+            cmd.arg("--systemd")
+                .arg(format!("WAYLAND_DISPLAY={wd}"))
+                .arg("XDG_CURRENT_DESKTOP=Vitra")
+                .arg("XDG_SESSION_TYPE=wayland");
+            if let Some(d) = x11 {
+                cmd.arg(format!("DISPLAY={d}"));
+            }
+            if let Some(p) = ipc {
+                cmd.arg(format!("VITRA_IPC_SOCK={}", p.display()));
+            }
+            if let Some(p) = ui {
+                cmd.arg(format!("VITRA_UI_SOCK={}", p.display()));
+            }
+            let _ = cmd
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        });
+    }
+
     pub fn spawn_terminal(&self) {
         let configured = self.config.general.terminal.as_str();
         let candidates = [configured, "foot", "kitty"];
@@ -1911,6 +2034,39 @@ impl SessionLockHandler for VitraState {
     }
 }
 
+impl WlrDataControlHandler for VitraState {
+    fn data_control_state(&self) -> &WlrDataControlState {
+        &self.wlr_data_control_state
+    }
+}
+
+impl ExtDataControlHandler for VitraState {
+    fn data_control_state(&self) -> &ExtDataControlState {
+        &self.ext_data_control_state
+    }
+}
+
+impl KeyboardShortcutsInhibitHandler for VitraState {
+    fn keyboard_shortcuts_inhibit_state(&mut self) -> &mut KeyboardShortcutsInhibitState {
+        &mut self.keyboard_shortcuts_inhibit_state
+    }
+
+    fn new_inhibitor(&mut self, inhibitor: KeyboardShortcutsInhibitor) {
+        info!("KeyboardShortcutsInhibit: activating inhibitor for client surface");
+        inhibitor.activate();
+    }
+}
+
+impl IdleInhibitHandler for VitraState {
+    fn inhibit(&mut self, surface: WlSurface) {
+        self.idle_inhibitors.insert(surface.id());
+    }
+
+    fn uninhibit(&mut self, surface: WlSurface) {
+        self.idle_inhibitors.remove(&surface.id());
+    }
+}
+
 impl smithay::wayland::tablet_manager::TabletSeatHandler for VitraState {}
 impl ClientDndGrabHandler for VitraState {}
 impl ServerDndGrabHandler for VitraState {}
@@ -1927,7 +2083,12 @@ delegate_layer_shell!(VitraState);
 delegate_session_lock!(VitraState);
 delegate_seat!(VitraState);
 delegate_data_device!(VitraState);
+delegate_data_control!(VitraState);
+delegate_ext_data_control!(VitraState);
 delegate_primary_selection!(VitraState);
+delegate_keyboard_shortcuts_inhibit!(VitraState);
+delegate_idle_inhibit!(VitraState);
+delegate_pointer_gestures!(VitraState);
 delegate_xdg_activation!(VitraState);
 delegate_viewporter!(VitraState);
 delegate_fractional_scale!(VitraState);

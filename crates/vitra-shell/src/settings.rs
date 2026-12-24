@@ -63,6 +63,15 @@ pub struct SettingsState {
     pub gap_outer: i32,
     pub default_ratio: f32,
     pub animate_windows: bool,
+    pub mouse_sensitivity: f32,
+    pub mouse_flat_accel: bool,
+    pub tap_to_click: bool,
+    pub natural_scroll: bool,
+    pub repeat_rate: i32,
+    pub night_light: bool,
+    pub night_light_temp: u32,
+    pub idle_lock_secs: u32,
+    pub idle_dpms_secs: u32,
     pub xwayland: bool,
     pub bar: BarPrefs,
 }
@@ -84,6 +93,15 @@ impl Default for SettingsState {
             gap_outer: 14,
             default_ratio: 0.5,
             animate_windows: true,
+            mouse_sensitivity: 0.0,
+            mouse_flat_accel: false,
+            tap_to_click: true,
+            natural_scroll: true,
+            repeat_rate: 35,
+            night_light: false,
+            night_light_temp: 4200,
+            idle_lock_secs: 0,
+            idle_dpms_secs: 0,
             xwayland: true,
             bar: BarPrefs::default(),
         }
@@ -106,6 +124,15 @@ pub enum SettingsAction {
     SetGapOuter(i32),
     SetDefaultRatio(f32),
     SetAnimateWindows(bool),
+    SetMouseSensitivity(f32),
+    SetMouseFlatAccel(bool),
+    SetTapToClick(bool),
+    SetNaturalScroll(bool),
+    SetRepeatRate(i32),
+    SetNightLight(bool),
+    SetNightLightTemp(u32),
+    CycleIdleLock,
+    CycleIdleDpms,
     SetBarPrefs(BarPrefs),
     ToggleWifi,
     ToggleBluetooth,
@@ -121,15 +148,19 @@ pub enum SettingsTab {
     Appearance = 0,
     Wallpaper = 1,
     Layout = 2,
-    TopBar = 3,
-    NetworkAudio = 4,
-    System = 5,
+    Input = 3,
+    DisplayPower = 4,
+    TopBar = 5,
+    NetworkAudio = 6,
+    System = 7,
 }
 
-const TABS: [(SettingsTab, &str); 6] = [
+const TABS: [(SettingsTab, &str); 8] = [
     (SettingsTab::Appearance, "Appearance"),
     (SettingsTab::Wallpaper, "Wallpaper"),
     (SettingsTab::Layout, "Layout"),
+    (SettingsTab::Input, "Input"),
+    (SettingsTab::DisplayPower, "Display & Power"),
     (SettingsTab::TopBar, "Top Bar"),
     (SettingsTab::NetworkAudio, "Network & Sound"),
     (SettingsTab::System, "System"),
@@ -163,6 +194,8 @@ pub struct LiquidSettings {
     theme_btns: [LiquidButton; 3],
     quality_btn: LiquidButton,
     wp_refresh_btn: LiquidButton,
+    idle_lock_btn: LiquidButton,
+    idle_dpms_btn: LiquidButton,
     save_btn: LiquidButton,
 
     frost_slider: LiquidSlider,
@@ -171,11 +204,18 @@ pub struct LiquidSettings {
     gap_inner_slider: LiquidSlider,
     gap_outer_slider: LiquidSlider,
     ratio_slider: LiquidSlider,
+    mouse_sens_slider: LiquidSlider,
+    repeat_rate_slider: LiquidSlider,
+    night_temp_slider: LiquidSlider,
     vol_slider: LiquidSlider,
 
     app_blur_toggle: LiquidToggle,
     auto_wp_theme_toggle: LiquidToggle,
     anim_toggle: LiquidToggle,
+    flat_accel_toggle: LiquidToggle,
+    tap_click_toggle: LiquidToggle,
+    nat_scroll_toggle: LiquidToggle,
+    night_light_toggle: LiquidToggle,
     bar_ws_toggle: LiquidToggle,
     bar_title_toggle: LiquidToggle,
     bar_clock_toggle: LiquidToggle,
@@ -206,6 +246,8 @@ impl LiquidSettings {
             theme_btns: [LiquidButton::new(); 3],
             quality_btn: LiquidButton::new(),
             wp_refresh_btn: LiquidButton::new(),
+            idle_lock_btn: LiquidButton::new(),
+            idle_dpms_btn: LiquidButton::new(),
             save_btn: LiquidButton::new(),
             frost_slider: LiquidSlider::new(state.frost, dummy),
             corner_slider: LiquidSlider::new((state.window_corner_radius / 24.0).clamp(0.0, 1.0), dummy),
@@ -213,11 +255,18 @@ impl LiquidSettings {
             gap_inner_slider: LiquidSlider::new((state.gap_inner as f32 / 32.0).clamp(0.0, 1.0), dummy),
             gap_outer_slider: LiquidSlider::new((state.gap_outer as f32 / 40.0).clamp(0.0, 1.0), dummy),
             ratio_slider: LiquidSlider::new(((state.default_ratio - 0.3) / 0.4).clamp(0.0, 1.0), dummy),
+            mouse_sens_slider: LiquidSlider::new(((state.mouse_sensitivity + 1.0) * 0.5).clamp(0.0, 1.0), dummy),
+            repeat_rate_slider: LiquidSlider::new(((state.repeat_rate as f32 - 15.0) / 45.0).clamp(0.0, 1.0), dummy),
+            night_temp_slider: LiquidSlider::new(((state.night_light_temp as f32 - 2700.0) / 3800.0).clamp(0.0, 1.0), dummy),
             vol_slider: LiquidSlider::new(initial_vol, dummy),
             app_blur_toggle: LiquidToggle::new(state.app_blur, 0.82).with_tint(LiquidToggle::APPLE_BLUE),
             auto_wp_theme_toggle: LiquidToggle::new(state.auto_theme_from_wallpaper, 0.82)
                 .with_tint(LiquidToggle::APPLE_GREEN),
             anim_toggle: LiquidToggle::new(state.animate_windows, 0.82).with_tint(LiquidToggle::APPLE_GREEN),
+            flat_accel_toggle: LiquidToggle::new(state.mouse_flat_accel, 0.82).with_tint(LiquidToggle::APPLE_BLUE),
+            tap_click_toggle: LiquidToggle::new(state.tap_to_click, 0.82).with_tint(LiquidToggle::APPLE_GREEN),
+            nat_scroll_toggle: LiquidToggle::new(state.natural_scroll, 0.82).with_tint(LiquidToggle::APPLE_BLUE),
+            night_light_toggle: LiquidToggle::new(state.night_light, 0.82).with_tint(Color::rgba(0.95, 0.58, 0.18, 1.0)),
             bar_ws_toggle: LiquidToggle::new(state.bar.show_workspaces, 0.82).with_tint(LiquidToggle::APPLE_BLUE),
             bar_title_toggle: LiquidToggle::new(state.bar.show_window_title, 0.82).with_tint(LiquidToggle::APPLE_BLUE),
             bar_clock_toggle: LiquidToggle::new(state.bar.show_clock, 0.82).with_tint(LiquidToggle::APPLE_BLUE),
@@ -249,10 +298,17 @@ impl LiquidSettings {
             || self.gap_inner_slider.is_dragging()
             || self.gap_outer_slider.is_dragging()
             || self.ratio_slider.is_dragging()
+            || self.mouse_sens_slider.is_dragging()
+            || self.repeat_rate_slider.is_dragging()
+            || self.night_temp_slider.is_dragging()
             || self.vol_slider.is_dragging()
             || self.app_blur_toggle.is_dragging()
             || self.auto_wp_theme_toggle.is_dragging()
             || self.anim_toggle.is_dragging()
+            || self.flat_accel_toggle.is_dragging()
+            || self.tap_click_toggle.is_dragging()
+            || self.nat_scroll_toggle.is_dragging()
+            || self.night_light_toggle.is_dragging()
             || self.bar_ws_toggle.is_dragging()
             || self.bar_title_toggle.is_dragging()
             || self.bar_clock_toggle.is_dragging()
@@ -328,6 +384,18 @@ impl LiquidSettings {
         if !self.ratio_slider.is_dragging() {
             self.ratio_slider.set_value_external(((st.default_ratio - 0.3) / 0.4).clamp(0.0, 1.0));
         }
+        if !self.mouse_sens_slider.is_dragging() {
+            self.mouse_sens_slider
+                .set_value_external(((st.mouse_sensitivity + 1.0) * 0.5).clamp(0.0, 1.0));
+        }
+        if !self.repeat_rate_slider.is_dragging() {
+            self.repeat_rate_slider
+                .set_value_external(((st.repeat_rate as f32 - 15.0) / 45.0).clamp(0.0, 1.0));
+        }
+        if !self.night_temp_slider.is_dragging() {
+            self.night_temp_slider
+                .set_value_external(((st.night_light_temp as f32 - 2700.0) / 3800.0).clamp(0.0, 1.0));
+        }
         if !self.vol_slider.is_dragging() {
             self.vol_slider.set_value_external(vol);
         }
@@ -335,6 +403,10 @@ impl LiquidSettings {
         self.auto_wp_theme_toggle
             .sync_external(st.auto_theme_from_wallpaper);
         self.anim_toggle.sync_external(st.animate_windows);
+        self.flat_accel_toggle.sync_external(st.mouse_flat_accel);
+        self.tap_click_toggle.sync_external(st.tap_to_click);
+        self.nat_scroll_toggle.sync_external(st.natural_scroll);
+        self.night_light_toggle.sync_external(st.night_light);
         self.bar_ws_toggle.sync_external(st.bar.show_workspaces);
         self.bar_title_toggle.sync_external(st.bar.show_window_title);
         self.bar_clock_toggle.sync_external(st.bar.show_clock);
@@ -498,6 +570,19 @@ impl LiquidSettings {
                 m |= self.ratio_slider.tick(Self::slider_in_row(Self::row_rect(c, 2)), dt);
                 m |= self.anim_toggle.tick(dt);
             }
+            SettingsTab::Input => {
+                m |= self.mouse_sens_slider.tick(Self::slider_in_row(Self::row_rect(c, 0)), dt);
+                m |= self.flat_accel_toggle.tick(dt);
+                m |= self.tap_click_toggle.tick(dt);
+                m |= self.nat_scroll_toggle.tick(dt);
+                m |= self.repeat_rate_slider.tick(Self::slider_in_row(Self::row_rect(c, 4)), dt);
+            }
+            SettingsTab::DisplayPower => {
+                m |= self.night_light_toggle.tick(dt);
+                m |= self.night_temp_slider.tick(Self::slider_in_row(Self::row_rect(c, 1)), dt);
+                m |= self.idle_lock_btn.tick(Self::quality_btn_rect(Self::row_rect(c, 2)), self.pointer, dt);
+                m |= self.idle_dpms_btn.tick(Self::quality_btn_rect(Self::row_rect(c, 3)), self.pointer, dt);
+            }
             SettingsTab::TopBar => {
                 m |= self.bar_ws_toggle.tick(dt);
                 m |= self.bar_title_toggle.tick(dt);
@@ -594,6 +679,33 @@ impl LiquidSettings {
                 if self.anim_toggle.on_motion(pos, Self::toggle_in_row(Self::row_rect(c, 3), &self.anim_toggle)) {
                     return (true, None);
                 }
+            }
+            SettingsTab::Input => {
+                let (d, v) = self.mouse_sens_slider.on_motion(pos, Self::slider_in_row(Self::row_rect(c, 0)));
+                if d {
+                    return (true, v.map(|x| SettingsAction::SetMouseSensitivity((x * 2.0 - 1.0).clamp(-1.0, 1.0))));
+                }
+                if self.flat_accel_toggle.on_motion(pos, Self::toggle_in_row(Self::row_rect(c, 1), &self.flat_accel_toggle))
+                    || self.tap_click_toggle.on_motion(pos, Self::toggle_in_row(Self::row_rect(c, 2), &self.tap_click_toggle))
+                    || self.nat_scroll_toggle.on_motion(pos, Self::toggle_in_row(Self::row_rect(c, 3), &self.nat_scroll_toggle))
+                {
+                    return (true, None);
+                }
+                let (d, v) = self.repeat_rate_slider.on_motion(pos, Self::slider_in_row(Self::row_rect(c, 4)));
+                if d {
+                    return (true, v.map(|x| SettingsAction::SetRepeatRate((15.0 + x * 45.0).round() as i32)));
+                }
+            }
+            SettingsTab::DisplayPower => {
+                if self.night_light_toggle.on_motion(pos, Self::toggle_in_row(Self::row_rect(c, 0), &self.night_light_toggle)) {
+                    return (true, None);
+                }
+                let (d, v) = self.night_temp_slider.on_motion(pos, Self::slider_in_row(Self::row_rect(c, 1)));
+                if d {
+                    return (true, v.map(|x| SettingsAction::SetNightLightTemp(((2700.0 + x * 3800.0) / 100.0).round() as u32 * 100)));
+                }
+                dirty |= self.idle_lock_btn.on_motion(pos, Self::quality_btn_rect(Self::row_rect(c, 2)));
+                dirty |= self.idle_dpms_btn.on_motion(pos, Self::quality_btn_rect(Self::row_rect(c, 3)));
             }
             SettingsTab::TopBar => {
                 let toggles: [(&mut LiquidToggle, usize); 5] = [
@@ -748,6 +860,50 @@ impl LiquidSettings {
                 let (c3, v3) = self.anim_toggle.on_button(pressed, pos, r3);
                 if c3 {
                     return (true, v3.map(SettingsAction::SetAnimateWindows));
+                }
+            }
+            SettingsTab::Input => {
+                let (c0, v0) = self.mouse_sens_slider.on_button(pressed, pos, Self::slider_in_row(Self::row_rect(c, 0)));
+                if c0 {
+                    return (true, v0.map(|x| SettingsAction::SetMouseSensitivity((x * 2.0 - 1.0).clamp(-1.0, 1.0))));
+                }
+                let r1 = Self::toggle_in_row(Self::row_rect(c, 1), &self.flat_accel_toggle);
+                let (c1, v1) = self.flat_accel_toggle.on_button(pressed, pos, r1);
+                if c1 {
+                    return (true, v1.map(SettingsAction::SetMouseFlatAccel));
+                }
+                let r2 = Self::toggle_in_row(Self::row_rect(c, 2), &self.tap_click_toggle);
+                let (c2, v2) = self.tap_click_toggle.on_button(pressed, pos, r2);
+                if c2 {
+                    return (true, v2.map(SettingsAction::SetTapToClick));
+                }
+                let r3 = Self::toggle_in_row(Self::row_rect(c, 3), &self.nat_scroll_toggle);
+                let (c3, v3) = self.nat_scroll_toggle.on_button(pressed, pos, r3);
+                if c3 {
+                    return (true, v3.map(SettingsAction::SetNaturalScroll));
+                }
+                let (c4, v4) = self.repeat_rate_slider.on_button(pressed, pos, Self::slider_in_row(Self::row_rect(c, 4)));
+                if c4 {
+                    return (true, v4.map(|x| SettingsAction::SetRepeatRate((15.0 + x * 45.0).round() as i32)));
+                }
+            }
+            SettingsTab::DisplayPower => {
+                let r0 = Self::toggle_in_row(Self::row_rect(c, 0), &self.night_light_toggle);
+                let (c0, v0) = self.night_light_toggle.on_button(pressed, pos, r0);
+                if c0 {
+                    return (true, v0.map(SettingsAction::SetNightLight));
+                }
+                let (c1, v1) = self.night_temp_slider.on_button(pressed, pos, Self::slider_in_row(Self::row_rect(c, 1)));
+                if c1 {
+                    return (true, v1.map(|x| SettingsAction::SetNightLightTemp(((2700.0 + x * 3800.0) / 100.0).round() as u32 * 100)));
+                }
+                let (c2, clk2) = self.idle_lock_btn.on_button(pressed, pos, Self::quality_btn_rect(Self::row_rect(c, 2)));
+                if c2 {
+                    return (true, clk2.then_some(SettingsAction::CycleIdleLock));
+                }
+                let (c3, clk3) = self.idle_dpms_btn.on_button(pressed, pos, Self::quality_btn_rect(Self::row_rect(c, 3)));
+                if c3 {
+                    return (true, clk3.then_some(SettingsAction::CycleIdleDpms));
                 }
             }
             SettingsTab::TopBar => {
@@ -1206,6 +1362,119 @@ impl LiquidSettings {
                 draw_row_bg(r3, "Window Springs", base_ui);
                 self.anim_toggle.emit(Self::toggle_in_row(r3, &self.anim_toggle), darkness, p, base_ui, lens_glass);
             }
+            SettingsTab::Input => {
+                let r0 = Self::row_rect(c, 0);
+                draw_row_bg(r0, "Mouse Sensitivity", base_ui);
+                self.mouse_sens_slider.emit(Self::slider_in_row(r0), darkness, base_ui, lens_glass);
+                base_ui.push(UiCmd::Text {
+                    text: format!("{:+.2}", st.mouse_sensitivity).into(),
+                    pos: vec2(r0.max.x - 12.0, r0.center().y),
+                    size: 11.5,
+                    color: ink(0.75),
+                    align: TextAlign::Right,
+                });
+
+                let r1 = Self::row_rect(c, 1);
+                draw_row_bg(r1, "Raw Mouse (Flat Accel)", base_ui);
+                self.flat_accel_toggle.emit(Self::toggle_in_row(r1, &self.flat_accel_toggle), darkness, p, base_ui, lens_glass);
+
+                let r2 = Self::row_rect(c, 2);
+                draw_row_bg(r2, "Touchpad Tap-to-Click", base_ui);
+                self.tap_click_toggle.emit(Self::toggle_in_row(r2, &self.tap_click_toggle), darkness, p, base_ui, lens_glass);
+
+                let r3 = Self::row_rect(c, 3);
+                draw_row_bg(r3, "Natural Scroll", base_ui);
+                self.nat_scroll_toggle.emit(Self::toggle_in_row(r3, &self.nat_scroll_toggle), darkness, p, base_ui, lens_glass);
+
+                let r4 = Self::row_rect(c, 4);
+                draw_row_bg(r4, "Key Repeat Rate", base_ui);
+                self.repeat_rate_slider.emit(Self::slider_in_row(r4), darkness, base_ui, lens_glass);
+                base_ui.push(UiCmd::Text {
+                    text: format!("{}/s", st.repeat_rate).into(),
+                    pos: vec2(r4.max.x - 12.0, r4.center().y),
+                    size: 11.5,
+                    color: ink(0.75),
+                    align: TextAlign::Right,
+                });
+            }
+            SettingsTab::DisplayPower => {
+                let r0 = Self::row_rect(c, 0);
+                draw_row_bg(r0, "Night Light (HW Gamma)", base_ui);
+                self.night_light_toggle.emit(
+                    Self::toggle_in_row(r0, &self.night_light_toggle),
+                    darkness,
+                    p,
+                    base_ui,
+                    lens_glass,
+                );
+
+                let r1 = Self::row_rect(c, 1);
+                draw_row_bg(r1, "Color Temperature", base_ui);
+                self.night_temp_slider.emit(Self::slider_in_row(r1), darkness, base_ui, lens_glass);
+                base_ui.push(UiCmd::Text {
+                    text: format!("{}K", st.night_light_temp).into(),
+                    pos: vec2(r1.max.x - 12.0, r1.center().y),
+                    size: 11.5,
+                    color: ink(0.75),
+                    align: TextAlign::Right,
+                });
+
+                let r2 = Self::row_rect(c, 2);
+                draw_row_bg(r2, "Auto-Lock Idle Timer", base_ui);
+                self.idle_lock_btn.emit(
+                    Self::quality_btn_rect(r2),
+                    Corner::Capsule,
+                    format_idle_secs(st.idle_lock_secs),
+                    11.5,
+                    ButtonKind::Glass,
+                    darkness,
+                    p,
+                    base_ui,
+                );
+
+                let r3 = Self::row_rect(c, 3);
+                draw_row_bg(r3, "Screen Sleep (DPMS)", base_ui);
+                self.idle_dpms_btn.emit(
+                    Self::quality_btn_rect(r3),
+                    Corner::Capsule,
+                    format_idle_secs(st.idle_dpms_secs),
+                    11.5,
+                    ButtonKind::Glass,
+                    darkness,
+                    p,
+                    base_ui,
+                );
+
+                let info_r = Rect::from_min_size(vec2(c.min.x, Self::row_rect(c, 4).min.y), vec2(c.width(), 56.0));
+                base_ui.push(UiCmd::Rect {
+                    rect: info_r,
+                    corner: Corner::Radius(12.0),
+                    color: row_fill,
+                    color2: None,
+                    gradient_dir: Vec2::ZERO,
+                    stroke: 0.0,
+                    soft: 0.0,
+                });
+                let vrr_s = if perf.vrr_active { "Active" } else { "Auto" };
+                base_ui.push(UiCmd::Text {
+                    text: format!(
+                        "Active Outputs: {}  ·  VRR: {vrr_s}  ·  Hotplug: Live",
+                        perf.outputs_count
+                    )
+                    .into(),
+                    pos: vec2(info_r.min.x + 12.0, info_r.min.y + 19.0),
+                    size: 11.5,
+                    color: ink(0.86),
+                    align: TextAlign::Left,
+                });
+                base_ui.push(UiCmd::Text {
+                    text: "Per-monitor mode/Hz/scale configurable via [[output]] in vitra.toml".into(),
+                    pos: vec2(info_r.min.x + 12.0, info_r.min.y + 39.0),
+                    size: 10.8,
+                    color: ink(0.55),
+                    align: TextAlign::Left,
+                });
+            }
             SettingsTab::TopBar => {
                 let items: [(&'static str, &LiquidToggle); 5] = [
                     ("Dynamic Workspaces", &self.bar_ws_toggle),
@@ -1410,6 +1679,16 @@ fn collect_images_in_dir(
             path: Some(path_str),
             thumb_key: Some(thumb_key),
         });
+    }
+}
+
+fn format_idle_secs(secs: u32) -> String {
+    if secs == 0 {
+        "Off".into()
+    } else if secs < 60 {
+        format!("{secs}s")
+    } else {
+        format!("{} min", secs / 60)
     }
 }
 

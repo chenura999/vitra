@@ -117,6 +117,12 @@ fn build_request(args: &[&str]) -> Result<Value, String> {
         }
         ["screenshot"] => Ok(json!({ "cmd": "screenshot", "path": null })),
         ["screenshot", path] => Ok(json!({ "cmd": "screenshot", "path": path })),
+        ["nightlight", "on"] => Ok(json!({ "cmd": "set_night_light", "enabled": true })),
+        ["nightlight", "off"] => Ok(json!({ "cmd": "set_night_light", "enabled": false })),
+        ["nightlight", temp] => {
+            let k: u32 = temp.parse().map_err(|_| format!("invalid Kelvin temp: {temp}"))?;
+            Ok(json!({ "cmd": "set_night_light", "enabled": true, "temp": k }))
+        }
         _ => Err(format!("unknown command: {:?}", args)),
     }
 }

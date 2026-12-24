@@ -42,6 +42,12 @@ pub enum IpcRequest {
         #[serde(default)]
         path: Option<String>,
     },
+    SetNightLight {
+        #[serde(default)]
+        enabled: Option<bool>,
+        #[serde(default)]
+        temp: Option<u32>,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

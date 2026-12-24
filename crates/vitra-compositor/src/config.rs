@@ -20,6 +20,12 @@ pub struct VitraConfig {
     pub layout: LayoutSection,
     pub glass: GlassSection,
     pub bar: BarSection,
+    pub input: InputSection,
+    pub display: DisplaySection,
+    #[serde(default)]
+    pub output: Vec<OutputRule>,
+    #[serde(default)]
+    pub bind: Vec<KeybindRule>,
     #[serde(default)]
     pub window_rule: Vec<WindowRule>,
 }
@@ -31,6 +37,10 @@ impl Default for VitraConfig {
             layout: LayoutSection::default(),
             glass: GlassSection::default(),
             bar: BarSection::default(),
+            input: InputSection::default(),
+            display: DisplaySection::default(),
+            output: Vec::new(),
+            bind: Vec::new(),
             window_rule: vec![
                 WindowRule {
                     app_id: Some("foot".into()),
@@ -215,6 +225,175 @@ impl BarSection {
     }
 }
 
+/// Mouse, touchpad, and keyboard input configuration (`[input]` in `vitra.toml`).
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(default)]
+pub struct InputSection {
+    /// Libinput pointer acceleration speed (`-1.0` slow .. `0.0` default .. `1.0` fast).
+    pub mouse_sensitivity: f64,
+    /// When `true`, uses raw `Flat` acceleration profile (ideal for competitive FPS gaming).
+    pub mouse_flat_accel: bool,
+    /// Touchpad tap-to-click.
+    pub tap_to_click: bool,
+    /// Touchpad natural (reverse) scrolling.
+    pub natural_scroll: bool,
+    /// Keyboard repeat rate (keys per second, `15..=60`).
+    pub repeat_rate: i32,
+    /// Keyboard repeat delay (milliseconds, `150..=600`).
+    pub repeat_delay: i32,
+    /// XKB keyboard layout (empty string uses system default, e.g. `"us"`, `"de"`, `"us,ru"`).
+    pub xkb_layout: String,
+}
+
+impl Default for InputSection {
+    fn default() -> Self {
+        Self {
+            mouse_sensitivity: 0.0,
+            mouse_flat_accel: false,
+            tap_to_click: true,
+            natural_scroll: true,
+            repeat_rate: 35,
+            repeat_delay: 300,
+            xkb_layout: String::new(),
+        }
+    }
+}
+
+/// User-defined custom keybinding (`[[bind]]` in `vitra.toml`).
+///
+/// Example:
+/// ```toml
+/// [[bind]]
+/// mods = ["super"]
+/// key = "b"
+/// action = "spawn"
+/// arg = "firefox"
+/// ```
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct KeybindRule {
+    #[serde(default)]
+    pub mods: Vec<String>,
+    pub key: String,
+    pub action: String,
+    #[serde(default)]
+    pub arg: Option<String>,
+}
+
+impl KeybindRule {
+    /// Returns `true` when the pressed modifiers match this rule's `mods` list exactly.
+    pub fn matches_modifiers(
+        &self,
+        mod_active: bool,
+        ctrl: bool,
+        shift: bool,
+        alt: bool,
+        logo: bool,
+        mod_is_super: bool,
+    ) -> bool {
+        let mut req_mod = false;
+        let mut req_ctrl = false;
+        let mut req_shift = false;
+        let mut req_alt = false;
+
+        for m in &self.mods {
+            match m.trim().to_ascii_lowercase().as_str() {
+                "mod" => req_mod = true,
+                "super" | "logo" | "meta" | "win" => {
+                    req_mod = true;
+                }
+                "ctrl" | "control" => req_ctrl = true,
+                "shift" => req_shift = true,
+                "alt" => {
+                    if !mod_is_super {
+                        req_mod = true;
+                    } else {
+                        req_alt = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let _ = logo;
+
+        let ok_mod = mod_active == req_mod;
+        let ok_ctrl = ctrl == req_ctrl;
+        let ok_shift = shift == req_shift;
+        let ok_alt = if mod_is_super { alt == req_alt } else { true };
+        ok_mod && ok_ctrl && ok_shift && ok_alt
+    }
+}
+
+/// Display Night Light (hardware CRTC gamma LUT) and idle power settings (`[display]`).
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(default)]
+pub struct DisplaySection {
+    /// Hardware Night Light enabled (0.00 ms GPU cost via DRM CRTC gamma LUT).
+    pub night_light: bool,
+    /// Warm color temperature in Kelvin (`2700..=6500`, default `4200`).
+    pub night_light_temp: u32,
+    /// Automatically engage Liquid Glass Lock Screen after N seconds idle (`0` = off).
+    pub idle_lock_secs: u32,
+    /// Automatically turn off displays via DRM DPMS after N seconds idle (`0` = off).
+    pub idle_dpms_secs: u32,
+}
+
+impl Default for DisplaySection {
+    fn default() -> Self {
+        Self {
+            night_light: false,
+            night_light_temp: 4200,
+            idle_lock_secs: 0,
+            idle_dpms_secs: 0,
+        }
+    }
+}
+
+/// Per-monitor configuration (`[[output]]` in `vitra.toml`).
+///
+/// Example:
+/// ```toml
+/// [[output]]
+/// name = "DP-1"
+/// mode = "2560x1440@144"
+/// scale = 1.25
+/// vrr = "on_demand"
+/// ```
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct OutputRule {
+    pub name: String,
+    /// Optional `"WxH@Hz"` or `"WxH"` mode selector (e.g. `"1920x1080@144"`).
+    #[serde(default)]
+    pub mode: Option<String>,
+    /// Optional fractional scale (`0.5..=3.0`, default `1.0`).
+    #[serde(default)]
+    pub scale: Option<f64>,
+    /// Optional explicit logical position X.
+    #[serde(default)]
+    pub x: Option<i32>,
+    /// Optional explicit logical position Y.
+    #[serde(default)]
+    pub y: Option<i32>,
+    /// VRR policy: `"on_demand"` / `"auto"` (fullscreen games), `"on"` (always), `"off"`.
+    #[serde(default)]
+    pub vrr: Option<String>,
+}
+
+impl OutputRule {
+    /// Parses `mode = "WxH@Hz"` or `"WxH"` into `(width, height, optional_hz)`.
+    pub fn parsed_mode(&self) -> Option<(u16, u16, Option<u32>)> {
+        let raw = self.mode.as_deref()?.trim();
+        let (res, hz_str) = match raw.split_once('@') {
+            Some((r, h)) => (r, Some(h.trim_end_matches("Hz").trim_end_matches("hz"))),
+            None => (raw, None),
+        };
+        let (w_str, h_str) = res.split_once('x').or_else(|| res.split_once('X'))?;
+        let w = w_str.trim().parse::<u16>().ok()?;
+        let h = h_str.trim().parse::<u16>().ok()?;
+        let hz = hz_str.and_then(|s| s.trim().parse::<f32>().ok().map(|v| v.round() as u32));
+        Some((w, h, hz))
+    }
+}
+
 /// Declarative per-window rule (`[[window_rule]]` in `vitra.toml`).
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct WindowRule {
@@ -277,6 +456,13 @@ impl VitraConfig {
 
     pub fn resolved_wallpaper(&self) -> Option<PathBuf> {
         self.general.wallpaper.as_deref().map(expand_tilde)
+    }
+
+    /// Finds a matching `[[output]]` configuration for `output_name` (case-insensitive).
+    pub fn find_output_rule(&self, output_name: &str) -> Option<&OutputRule> {
+        self.output
+            .iter()
+            .find(|o| o.name.trim().eq_ignore_ascii_case(output_name))
     }
 
     /// Saves the current live configuration cleanly to `path` (`~/.config/vitra/vitra.toml`).
@@ -441,5 +627,57 @@ mod tests {
 
         let p = cfg.match_rules("org.pulseaudio.pavucontrol", "Volume Control");
         assert_eq!(p.floating, Some(true));
+    }
+
+    #[test]
+    fn parses_input_section_and_custom_keybinds() {
+        let sample = r#"
+[input]
+mouse_sensitivity = -0.25
+mouse_flat_accel = true
+tap_to_click = false
+natural_scroll = true
+repeat_rate = 45
+xkb_layout = "us"
+
+[[bind]]
+mods = ["super", "shift"]
+key = "b"
+action = "spawn"
+arg = "firefox"
+"#;
+        let cfg: VitraConfig = toml::from_str(sample).expect("valid input & bind config");
+        assert!((cfg.input.mouse_sensitivity - (-0.25)).abs() < 1e-6);
+        assert!(cfg.input.mouse_flat_accel);
+        assert!(!cfg.input.tap_to_click);
+        assert_eq!(cfg.input.repeat_rate, 45);
+        assert_eq!(cfg.bind.len(), 1);
+        assert!(cfg.bind[0].matches_modifiers(true, false, true, false, true, true));
+        assert!(!cfg.bind[0].matches_modifiers(true, false, false, false, true, true));
+    }
+
+    #[test]
+    fn parses_display_and_output_rules() {
+        let sample = r#"
+[display]
+night_light = true
+night_light_temp = 3800
+idle_lock_secs = 300
+idle_dpms_secs = 600
+
+[[output]]
+name = "DP-1"
+mode = "2560x1440@144"
+scale = 1.25
+vrr = "on"
+"#;
+        let cfg: VitraConfig = toml::from_str(sample).expect("valid display & output config");
+        assert!(cfg.display.night_light);
+        assert_eq!(cfg.display.night_light_temp, 3800);
+        assert_eq!(cfg.display.idle_lock_secs, 300);
+        assert_eq!(cfg.display.idle_dpms_secs, 600);
+        let out = cfg.find_output_rule("dp-1").unwrap();
+        assert_eq!(out.parsed_mode(), Some((2560, 1440, Some(144))));
+        assert_eq!(out.scale, Some(1.25));
     }
 }

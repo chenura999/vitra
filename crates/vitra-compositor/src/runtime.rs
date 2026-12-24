@@ -21,8 +21,10 @@ use smithay::{
     backend::{
         allocator::Fourcc,
         input::{
-            AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, InputBackend, InputEvent,
-            KeyState, KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent, PointerMotionEvent,
+            AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, GestureBeginEvent,
+            GestureEndEvent, GesturePinchUpdateEvent, GestureSwipeUpdateEvent, InputBackend,
+            InputEvent, KeyState, KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent,
+            PointerMotionEvent,
         },
         renderer::{
             Frame, Renderer,
@@ -41,7 +43,11 @@ use smithay::{
     input::{
         keyboard::{FilterResult, Keysym},
         pointer::{
-            AxisFrame, ButtonEvent, CursorImageStatus, CursorImageSurfaceData, MotionEvent,
+            AxisFrame, ButtonEvent, CursorImageStatus, CursorImageSurfaceData,
+            GestureHoldBeginEvent, GestureHoldEndEvent, GesturePinchBeginEvent,
+            GesturePinchEndEvent, GesturePinchUpdateEvent as PtrGesturePinchUpdateEvent,
+            GestureSwipeBeginEvent, GestureSwipeEndEvent,
+            GestureSwipeUpdateEvent as PtrGestureSwipeUpdateEvent, MotionEvent,
             RelativeMotionEvent,
         },
     },
@@ -69,7 +75,7 @@ use vitra_glass::{
     Color, Corner, GlStateGuard, Glass, GlassRenderer, GlassTheme, Quality, Rect, UiCmd,
     UiRenderer, vec2,
 };
-use vitra_layout::Direction;
+use vitra_layout::{Direction, LayoutRect};
 use vitra_shell::{
     CardPreset, FRAMETIME_SAMPLES, MediaStatus, PerfSnapshot, SettingsState, ShellAction,
     ShellSnapshot, SystemStatus,
@@ -81,7 +87,7 @@ use crate::config::{BarSection, create_config_inotify_fd, drain_inotify_fd, load
 use crate::dbus::{DbusEvent, DbusHandle, MediaCmd};
 use crate::ipc::{IpcRequest, IpcResponse, IpcServer, default_screenshot_path, handle_client_stream};
 use crate::screencopy::{PendingScreencopy, fulfill_captures};
-use crate::state::{ClientState, VitraState, WindowDrag};
+use crate::state::{ClientState, CompMod, VitraState, WindowDrag, WindowDragKind};
 use crate::ui_server::{UiServer, register_ui_server, send_ui_event};
 use crate::wallpaper::WallpaperRenderer;
 
@@ -772,6 +778,7 @@ pub struct VitraRuntime {
     pub start_time: Instant,
     pub last_tick: Instant,
     pub last_perf_log: Instant,
+    pub last_user_activity: Instant,
     pub output_scale: f64,
     pub ipc_server: Option<IpcServer>,
     pub ui_server: Option<UiServer>,
@@ -792,6 +799,9 @@ pub struct VitraRuntime {
     pub shell_dirty_for_drm: bool,
     pub default_cursor_buf: MemoryRenderBuffer,
     pub rounded_win_prog: Option<GlesTexProgram>,
+    pub swipe_fingers: u32,
+    pub swipe_dx: f64,
+    pub swipe_triggered: bool,
     pub last_drm_perf: Cell<(u64, u32, u32, u32)>,
     pub capture_screencopies: RefCell<Vec<PendingScreencopy>>,
     pub capture_screenshots: RefCell<Vec<PathBuf>>,
@@ -876,6 +886,7 @@ impl VitraRuntime {
             start_time: Instant::now(),
             last_tick: Instant::now(),
             last_perf_log: Instant::now(),
+            last_user_activity: Instant::now(),
             output_scale: 1.0,
             ipc_server: None,
             ui_server: None,
@@ -894,6 +905,9 @@ impl VitraRuntime {
             shell_dirty_for_drm: true,
             default_cursor_buf: build_vitra_cursor_buffer(cursor_size),
             rounded_win_prog,
+            swipe_fingers: 0,
+            swipe_dx: 0.0,
+            swipe_triggered: false,
             last_drm_perf: Cell::new((0, 0, 0, 0)),
             capture_screencopies: RefCell::new(Vec::new()),
             capture_screenshots: RefCell::new(Vec::new()),
@@ -1087,6 +1101,15 @@ impl VitraRuntime {
             gap_outer: self.state.config.layout.gap_outer,
             default_ratio: self.state.config.layout.default_ratio,
             animate_windows: self.state.config.layout.animate_windows,
+            mouse_sensitivity: self.state.config.input.mouse_sensitivity.clamp(-1.0, 1.0) as f32,
+            mouse_flat_accel: self.state.config.input.mouse_flat_accel,
+            tap_to_click: self.state.config.input.tap_to_click,
+            natural_scroll: self.state.config.input.natural_scroll,
+            repeat_rate: self.state.config.input.repeat_rate.clamp(15, 60),
+            night_light: self.state.config.display.night_light,
+            night_light_temp: self.state.config.display.night_light_temp.clamp(2700, 6500),
+            idle_lock_secs: self.state.config.display.idle_lock_secs,
+            idle_dpms_secs: self.state.config.display.idle_dpms_secs,
             xwayland: self.state.config.general.xwayland,
             bar: self.state.config.bar.to_bar_prefs(),
         }
@@ -1136,16 +1159,31 @@ impl VitraRuntime {
             }
             GlassTheme::Auto => {}
         }
+        let old_cursor_sz = self.state.config.general.cursor_size;
+        let new_cursor_sz = cfg.general.cursor_size.clamp(18, 48);
+        let new_rate = cfg.input.repeat_rate.clamp(15, 60);
+        let new_delay = cfg.input.repeat_delay.clamp(150, 600);
         self.state.shell.set_bar_prefs(cfg.bar.to_bar_prefs());
         self.state.apply_config(cfg);
+        self.state.input_config_dirty = true;
+        self.state.gamma_dirty = true;
+        if let Some(kb) = self.state.seat.get_keyboard() {
+            kb.change_repeat_info(new_rate, new_delay);
+        }
+        if new_cursor_sz != old_cursor_sz {
+            self.default_cursor_buf = build_vitra_cursor_buffer(new_cursor_sz);
+            self.state.cursor_dirty = true;
+        }
 
         if new_wp != old_wp {
             if let Err(err) = self.wallpaper.borrow_mut().reload(new_wp.as_deref()) {
                 warn!("Wallpaper reload failed: {err}");
             } else {
                 self.wallpaper_commit.increment();
+                self.app_glass_commit.increment();
             }
         }
+        self.sync_theme_from_wallpaper();
         self.mark_shell_dirty();
         self.state.shell.push_notification(vitra_shell::IncomingNotification {
             id: 0,
@@ -1192,6 +1230,8 @@ impl VitraRuntime {
                     "direct_scanout_frames": self.total_direct_scanout_frames,
                     "blurred_apps": self.state.blurred_surfaces.len(),
                     "hosted_ui_apps": self.state.shell.hosted_ui_count(),
+                    "night_light": self.state.config.display.night_light,
+                    "night_light_temp": self.state.config.display.night_light_temp.clamp(2700, 6500),
                     "workspaces": ws,
                 }))
             }
@@ -1274,6 +1314,11 @@ impl VitraRuntime {
                     self.state.shell.open_settings_tab(vitra_shell::SettingsTab::Wallpaper);
                     self.mark_shell_dirty();
                     IpcResponse::ok_msg("opened wallpaper settings")
+                }
+                "settings_display" => {
+                    self.state.shell.open_settings_tab(vitra_shell::SettingsTab::DisplayPower);
+                    self.mark_shell_dirty();
+                    IpcResponse::ok_msg("opened display & power settings")
                 }
                 "perf" => {
                     self.state.shell.toggle_perf_hud();
@@ -1382,6 +1427,21 @@ impl VitraRuntime {
                 self.mark_shell_dirty();
                 IpcResponse::ok_msg("notification queued")
             }
+            IpcRequest::SetNightLight { enabled, temp } => {
+                if let Some(en) = enabled {
+                    self.state.config.display.night_light = en;
+                }
+                if let Some(k) = temp {
+                    self.state.config.display.night_light_temp = k.clamp(2700, 6500);
+                }
+                self.state.gamma_dirty = true;
+                self.mark_shell_dirty();
+                IpcResponse::ok_msg(format!(
+                    "night light: {} ({}K)",
+                    if self.state.config.display.night_light { "ON" } else { "OFF" },
+                    self.state.config.display.night_light_temp.clamp(2700, 6500),
+                ))
+            }
             IpcRequest::Screenshot { path } => {
                 let out = path.map(PathBuf::from).unwrap_or_else(default_screenshot_path);
                 let msg = format!("capturing screenshot -> {}", out.display());
@@ -1399,6 +1459,57 @@ impl VitraRuntime {
         self.state.needs_redraw = true;
     }
 
+    /// Computes time remaining until the next idle auto-lock or DRM DPMS power-save transition
+    /// (zero polling: `calloop` wakes up only when the timer actually expires!).
+    pub fn next_idle_power_timeout(&self, dpms_sleeping: bool) -> Option<Duration> {
+        if self.state.is_idle_inhibited() {
+            return None;
+        }
+        let elapsed = self.last_user_activity.elapsed();
+        let mut soonest: Option<Duration> = None;
+        let lock_s = self.state.config.display.idle_lock_secs;
+        if lock_s > 0 && !self.state.is_locked() {
+            let target = Duration::from_secs(lock_s as u64);
+            let rem = target.saturating_sub(elapsed);
+            soonest = Some(soonest.map_or(rem, |s| s.min(rem)));
+        }
+        let dpms_s = self.state.config.display.idle_dpms_secs;
+        if dpms_s > 0 && !dpms_sleeping {
+            let target = Duration::from_secs(dpms_s as u64);
+            let rem = target.saturating_sub(elapsed);
+            soonest = Some(soonest.map_or(rem, |s| s.min(rem)));
+        }
+        soonest
+    }
+
+    /// Engages the Liquid Glass Lock Screen when the configured `idle_lock_secs` timer
+    /// has expired and no `zwp_idle_inhibit_v1` inhibitor is active.
+    pub fn check_idle_lock(&mut self) -> bool {
+        let lock_s = self.state.config.display.idle_lock_secs;
+        if lock_s == 0 || self.state.is_locked() || self.state.is_idle_inhibited() {
+            return false;
+        }
+        if self.last_user_activity.elapsed() >= Duration::from_secs(lock_s as u64) {
+            self.state.shell.lock();
+            if let Some(kb) = self.state.seat.get_keyboard() {
+                let serial = SERIAL_COUNTER.next_serial();
+                kb.set_focus(&mut self.state, None, serial);
+            }
+            self.mark_shell_dirty();
+            info!("Idle: auto-locked session after {lock_s}s of inactivity");
+            return true;
+        }
+        false
+    }
+
+    /// Returns `true` when bare-metal DRM displays should enter hardware DPMS sleep.
+    pub fn should_dpms_sleep(&self) -> bool {
+        let dpms_s = self.state.config.display.idle_dpms_secs;
+        dpms_s > 0
+            && !self.state.is_idle_inhibited()
+            && self.last_user_activity.elapsed() >= Duration::from_secs(dpms_s as u64)
+    }
+
     /// Computes optimal `calloop` sleep timeout for nested `winit` (0% idle CPU!).
     pub fn idle_timeout(&self, animating: bool) -> Option<Duration> {
         if animating {
@@ -1410,6 +1521,9 @@ impl VitraRuntime {
             if let Some(exp) = self.state.shell.next_notification_expiry() {
                 next = next.min(exp.max(Duration::from_millis(16)));
             }
+            if let Some(idle_rem) = self.next_idle_power_timeout(true) {
+                next = next.min(idle_rem.max(Duration::from_millis(50)));
+            }
             Some(next)
         }
     }
@@ -1419,8 +1533,13 @@ impl VitraRuntime {
     /// When `vblank_pending` is true, sleeps cleanly until `DrmEvent::VBlank` (or input/Wayland)
     /// wakes the event loop — eliminating redundant 125 Hz timer wakeups and locking
     /// animations to the exact monitor refresh rate (60 / 120 / 144 / 240 Hz)!
-    pub fn idle_timeout_drm(&self, animating: bool, vblank_pending: bool) -> Option<Duration> {
-        if vblank_pending {
+    pub fn idle_timeout_drm(
+        &self,
+        animating: bool,
+        vblank_pending: bool,
+        dpms_sleeping: bool,
+    ) -> Option<Duration> {
+        if dpms_sleeping || vblank_pending {
             None
         } else if animating || self.state.needs_redraw || self.state.cursor_dirty {
             Some(Duration::ZERO)
@@ -1428,6 +1547,9 @@ impl VitraRuntime {
             let mut next = duration_until_next_minute();
             if let Some(exp) = self.state.shell.next_notification_expiry() {
                 next = next.min(exp.max(Duration::from_millis(16)));
+            }
+            if let Some(idle_rem) = self.next_idle_power_timeout(dpms_sleeping) {
+                next = next.min(idle_rem.max(Duration::from_millis(50)));
             }
             Some(next)
         }
@@ -1594,6 +1716,55 @@ impl VitraRuntime {
                 self.state.config.layout.animate_windows = anim;
                 self.mark_shell_dirty();
             }
+            ShellAction::SetMouseSensitivity(s) => {
+                self.state.config.input.mouse_sensitivity = (s as f64).clamp(-1.0, 1.0);
+                self.state.input_config_dirty = true;
+                self.mark_shell_dirty();
+            }
+            ShellAction::SetMouseFlatAccel(flat) => {
+                self.state.config.input.mouse_flat_accel = flat;
+                self.state.input_config_dirty = true;
+                self.mark_shell_dirty();
+            }
+            ShellAction::SetTapToClick(tap) => {
+                self.state.config.input.tap_to_click = tap;
+                self.state.input_config_dirty = true;
+                self.mark_shell_dirty();
+            }
+            ShellAction::SetNaturalScroll(nat) => {
+                self.state.config.input.natural_scroll = nat;
+                self.state.input_config_dirty = true;
+                self.mark_shell_dirty();
+            }
+            ShellAction::SetRepeatRate(rate) => {
+                let r = rate.clamp(15, 60);
+                self.state.config.input.repeat_rate = r;
+                let delay = self.state.config.input.repeat_delay.clamp(150, 600);
+                if let Some(kb) = self.state.seat.get_keyboard() {
+                    kb.change_repeat_info(r, delay);
+                }
+                self.mark_shell_dirty();
+            }
+            ShellAction::SetNightLight(enabled) => {
+                self.state.config.display.night_light = enabled;
+                self.state.gamma_dirty = true;
+                self.mark_shell_dirty();
+            }
+            ShellAction::SetNightLightTemp(temp) => {
+                self.state.config.display.night_light_temp = temp.clamp(2700, 6500);
+                self.state.gamma_dirty = true;
+                self.mark_shell_dirty();
+            }
+            ShellAction::CycleIdleLock => {
+                self.state.config.display.idle_lock_secs =
+                    next_idle_preset(self.state.config.display.idle_lock_secs);
+                self.mark_shell_dirty();
+            }
+            ShellAction::CycleIdleDpms => {
+                self.state.config.display.idle_dpms_secs =
+                    next_idle_preset(self.state.config.display.idle_dpms_secs);
+                self.mark_shell_dirty();
+            }
             ShellAction::SetBarPrefs(prefs) => {
                 self.state.config.bar = BarSection::from_bar_prefs(prefs);
                 self.state.shell.set_bar_prefs(prefs);
@@ -1698,6 +1869,12 @@ impl VitraRuntime {
     ) {
         let logical_w = phys_size.w as f64 / self.output_scale;
         let logical_h = phys_size.h as f64 / self.output_scale;
+        if !matches!(
+            event,
+            InputEvent::DeviceAdded { .. } | InputEvent::DeviceRemoved { .. }
+        ) {
+            self.last_user_activity = Instant::now();
+        }
 
         match event {
             InputEvent::Keyboard { event } => {
@@ -1886,6 +2063,41 @@ impl VitraRuntime {
                             state.needs_redraw = true;
                             state.suppressed_keys.insert(keycode);
                             return FilterResult::Intercept(());
+                        }
+
+                        // Respect `zwp_keyboard_shortcuts_inhibit_v1` (VMs, remote play, games)
+                        // while still allowing VT switches, lock screen, and hardware media keys above.
+                        if state.shortcuts_inhibited_for_focused() {
+                            return FilterResult::Forward;
+                        }
+
+                        // User custom `[[bind]]` rules from `~/.config/vitra/vitra.toml`.
+                        if key_state == KeyState::Pressed && !state.config.bind.is_empty() {
+                            let mod_is_super = state.comp_mod == CompMod::Super;
+                            let matched_bind = state
+                                .config
+                                .bind
+                                .iter()
+                                .find(|b| {
+                                    b.matches_modifiers(
+                                        mod_active,
+                                        modifiers.ctrl,
+                                        modifiers.shift,
+                                        modifiers.alt,
+                                        modifiers.logo,
+                                        mod_is_super,
+                                    ) && keysym_matches_name(raw, &b.key)
+                                })
+                                .cloned();
+                            if let Some(rule) = matched_bind {
+                                if let Some(act) = execute_custom_bind(state, &rule.action, rule.arg.as_deref()) {
+                                    pending_action = Some(act);
+                                }
+                                shell_touched = true;
+                                state.needs_redraw = true;
+                                state.suppressed_keys.insert(keycode);
+                                return FilterResult::Intercept(());
+                            }
                         }
 
                         // F11 toggles fullscreen on the focused window.
@@ -2132,7 +2344,7 @@ impl VitraRuntime {
                 let pressed = event.state() == ButtonState::Pressed;
                 let pos = self.state.pointer_location;
 
-                if button == 0x110 {
+                if button == 0x110 || button == 0x111 {
                     if !pressed && self.state.window_drag.is_some() {
                         self.state.window_drag = None;
                         if self.state.refresh_rendered_placements() {
@@ -2141,6 +2353,7 @@ impl VitraRuntime {
                         return;
                     }
 
+                    // Mod + Left-Drag moves window; Mod + Right-Drag resizes window smoothly!
                     if pressed && self.state.mod_held {
                         if let Some((window, loc)) = self
                             .state
@@ -2149,14 +2362,29 @@ impl VitraRuntime {
                             .map(|(w, l)| (w.clone(), l))
                         {
                             if let Some(id) = self.state.find_window_id(&window) {
+                                let geo = window.geometry();
+                                let cur_size = if geo.size.w > 0 && geo.size.h > 0 {
+                                    geo.size
+                                } else {
+                                    (640, 420).into()
+                                };
                                 if !self.state.layout.is_floating(id) {
                                     self.state.layout.toggle_floating(id);
-                                    self.state.layout.move_floating(id, loc.x, loc.y);
+                                    self.state.layout.set_floating_rect(
+                                        id,
+                                        LayoutRect::new(loc.x, loc.y, cur_size.w, cur_size.h),
+                                    );
                                     self.state.sync_layout();
                                     self.mark_shell_dirty();
                                 }
+                                let kind = if button == 0x111 {
+                                    WindowDragKind::Resize { initial_size: cur_size }
+                                } else {
+                                    WindowDragKind::Move
+                                };
                                 self.state.window_drag = Some(WindowDrag {
                                     id,
+                                    kind,
                                     initial_window_loc: loc,
                                     initial_pointer_loc: pos,
                                 });
@@ -2164,6 +2392,9 @@ impl VitraRuntime {
                             }
                         }
                     }
+                }
+
+                if button == 0x110 {
 
                     // Do not intercept clicks on hidden top bar/dock during pure fullscreen.
                     let shell_interactive =
@@ -2264,6 +2495,127 @@ impl VitraRuntime {
                 pointer.axis(&mut self.state, frame);
                 pointer.frame(&mut self.state);
             }
+            InputEvent::GestureSwipeBegin { event } => {
+                self.swipe_fingers = event.fingers();
+                self.swipe_dx = 0.0;
+                self.swipe_triggered = false;
+                if self.swipe_fingers != 3 {
+                    let serial = SERIAL_COUNTER.next_serial();
+                    let pointer = self.state.seat.get_pointer().unwrap();
+                    pointer.gesture_swipe_begin(
+                        &mut self.state,
+                        &GestureSwipeBeginEvent {
+                            serial,
+                            time: event.time_msec(),
+                            fingers: event.fingers(),
+                        },
+                    );
+                }
+            }
+            InputEvent::GestureSwipeUpdate { event } => {
+                if self.swipe_fingers == 3 {
+                    self.swipe_dx += event.delta().x;
+                    if !self.swipe_triggered && self.swipe_dx.abs() >= 85.0 {
+                        let cur = self.state.layout.active_workspace();
+                        let next = if self.swipe_dx < 0.0 {
+                            (cur + 1).min(9)
+                        } else {
+                            cur.saturating_sub(1).max(1)
+                        };
+                        self.swipe_triggered = true;
+                        if next != cur {
+                            self.state.switch_workspace(next);
+                            self.mark_shell_dirty();
+                        }
+                    }
+                } else {
+                    let pointer = self.state.seat.get_pointer().unwrap();
+                    pointer.gesture_swipe_update(
+                        &mut self.state,
+                        &PtrGestureSwipeUpdateEvent {
+                            time: event.time_msec(),
+                            delta: event.delta(),
+                        },
+                    );
+                }
+            }
+            InputEvent::GestureSwipeEnd { event } => {
+                if self.swipe_fingers != 3 {
+                    let serial = SERIAL_COUNTER.next_serial();
+                    let pointer = self.state.seat.get_pointer().unwrap();
+                    pointer.gesture_swipe_end(
+                        &mut self.state,
+                        &GestureSwipeEndEvent {
+                            serial,
+                            time: event.time_msec(),
+                            cancelled: event.cancelled(),
+                        },
+                    );
+                }
+                self.swipe_fingers = 0;
+                self.swipe_dx = 0.0;
+                self.swipe_triggered = false;
+            }
+            InputEvent::GesturePinchBegin { event } => {
+                let serial = SERIAL_COUNTER.next_serial();
+                let pointer = self.state.seat.get_pointer().unwrap();
+                pointer.gesture_pinch_begin(
+                    &mut self.state,
+                    &GesturePinchBeginEvent {
+                        serial,
+                        time: event.time_msec(),
+                        fingers: event.fingers(),
+                    },
+                );
+            }
+            InputEvent::GesturePinchUpdate { event } => {
+                let pointer = self.state.seat.get_pointer().unwrap();
+                pointer.gesture_pinch_update(
+                    &mut self.state,
+                    &PtrGesturePinchUpdateEvent {
+                        time: event.time_msec(),
+                        delta: event.delta(),
+                        scale: event.scale(),
+                        rotation: event.rotation(),
+                    },
+                );
+            }
+            InputEvent::GesturePinchEnd { event } => {
+                let serial = SERIAL_COUNTER.next_serial();
+                let pointer = self.state.seat.get_pointer().unwrap();
+                pointer.gesture_pinch_end(
+                    &mut self.state,
+                    &GesturePinchEndEvent {
+                        serial,
+                        time: event.time_msec(),
+                        cancelled: event.cancelled(),
+                    },
+                );
+            }
+            InputEvent::GestureHoldBegin { event } => {
+                let serial = SERIAL_COUNTER.next_serial();
+                let pointer = self.state.seat.get_pointer().unwrap();
+                pointer.gesture_hold_begin(
+                    &mut self.state,
+                    &GestureHoldBeginEvent {
+                        serial,
+                        time: event.time_msec(),
+                        fingers: event.fingers(),
+                    },
+                );
+            }
+            InputEvent::GestureHoldEnd { event } => {
+                let serial = SERIAL_COUNTER.next_serial();
+                let pointer = self.state.seat.get_pointer().unwrap();
+                pointer.gesture_hold_end(
+                    &mut self.state,
+                    &GestureHoldEndEvent {
+                        serial,
+                        time: event.time_msec(),
+                        cancelled: event.cancelled(),
+                    },
+                );
+            }
             _ => {}
         }
     }
@@ -2279,10 +2631,22 @@ impl VitraRuntime {
 
         if let Some(drag) = &self.state.window_drag {
             let delta = pos - drag.initial_pointer_loc;
-            let nx = drag.initial_window_loc.x + delta.x.round() as i32;
-            let ny = drag.initial_window_loc.y + delta.y.round() as i32;
             let id = drag.id;
-            self.state.layout.move_floating(id, nx, ny);
+            match drag.kind {
+                WindowDragKind::Move => {
+                    let nx = drag.initial_window_loc.x + delta.x.round() as i32;
+                    let ny = drag.initial_window_loc.y + delta.y.round() as i32;
+                    self.state.layout.move_floating(id, nx, ny);
+                }
+                WindowDragKind::Resize { initial_size } => {
+                    let nw = (initial_size.w + delta.x.round() as i32).max(200);
+                    let nh = (initial_size.h + delta.y.round() as i32).max(140);
+                    self.state.layout.set_floating_rect(
+                        id,
+                        LayoutRect::new(drag.initial_window_loc.x, drag.initial_window_loc.y, nw, nh),
+                    );
+                }
+            }
             self.state.sync_layout();
             self.mark_shell_dirty();
             return;
@@ -2337,7 +2701,7 @@ impl VitraRuntime {
         phys_size: Size<i32, Physical>,
         is_primary: bool,
     ) -> Vec<VitraDrmElement<'a>> {
-        let scale_f64 = self.output_scale;
+        let scale_f64 = output.current_scale().fractional_scale();
         let scale = Scale::from(scale_f64);
         let logical_w = phys_size.w as f32 / scale_f64 as f32;
         let logical_h = phys_size.h as f32 / scale_f64 as f32;
@@ -3238,6 +3602,123 @@ fn keysym_to_workspace(sym: Keysym) -> Option<u8> {
     }
 }
 
+/// Matches an XKB `Keysym` against a case-insensitive key name from `[[bind]]` in `vitra.toml`.
+fn keysym_matches_name(sym: Keysym, key_name: &str) -> bool {
+    let k = key_name.trim().to_ascii_lowercase();
+    match k.as_str() {
+        "return" | "enter" => sym == Keysym::Return,
+        "space" => sym == Keysym::space,
+        "escape" | "esc" => sym == Keysym::Escape,
+        "tab" => sym == Keysym::Tab,
+        "backspace" => sym == Keysym::BackSpace,
+        "delete" | "del" => sym == Keysym::Delete,
+        "left" => sym == Keysym::Left,
+        "right" => sym == Keysym::Right,
+        "up" => sym == Keysym::Up,
+        "down" => sym == Keysym::Down,
+        "comma" | "," => sym == Keysym::comma,
+        "period" | "." => sym == Keysym::period,
+        "minus" | "-" => sym == Keysym::minus,
+        "equal" | "=" | "plus" => sym == Keysym::equal || sym == Keysym::plus,
+        "f1" => sym == Keysym::F1,
+        "f2" => sym == Keysym::F2,
+        "f3" => sym == Keysym::F3,
+        "f4" => sym == Keysym::F4,
+        "f5" => sym == Keysym::F5,
+        "f6" => sym == Keysym::F6,
+        "f7" => sym == Keysym::F7,
+        "f8" => sym == Keysym::F8,
+        "f9" => sym == Keysym::F9,
+        "f10" => sym == Keysym::F10,
+        "f11" => sym == Keysym::F11,
+        "f12" => sym == Keysym::F12,
+        s if s.len() == 1 => {
+            let target = s.chars().next().unwrap();
+            sym.key_char()
+                .is_some_and(|c| c.to_ascii_lowercase() == target)
+        }
+        _ => false,
+    }
+}
+
+/// Executes one user-defined `[[bind]]` rule from `vitra.toml`.
+fn execute_custom_bind(state: &mut VitraState, action: &str, arg: Option<&str>) -> Option<ShellAction> {
+    match action.trim().to_ascii_lowercase().as_str() {
+        "spawn" | "exec" => {
+            if let Some(cmd) = arg.filter(|s| !s.trim().is_empty()) {
+                state.launch_app(cmd, false);
+            }
+            None
+        }
+        "terminal" => {
+            state.spawn_terminal();
+            None
+        }
+        "close" => {
+            state.close_focused_window();
+            None
+        }
+        "floating" => {
+            state.toggle_floating_focused();
+            None
+        }
+        "fullscreen" => {
+            state.toggle_fullscreen_focused();
+            None
+        }
+        "workspace" => {
+            if let Some(ws) = arg.and_then(|s| s.parse::<u8>().ok()).filter(|w| (1..=9).contains(w)) {
+                state.switch_workspace(ws);
+            }
+            None
+        }
+        "move_to_workspace" => {
+            if let Some(ws) = arg.and_then(|s| s.parse::<u8>().ok()).filter(|w| (1..=9).contains(w)) {
+                state.move_focused_to_workspace(ws);
+            }
+            None
+        }
+        "scratchpad" => {
+            state.toggle_scratchpad();
+            None
+        }
+        "send_scratchpad" => {
+            state.toggle_window_in_scratchpad();
+            None
+        }
+        "launcher" => {
+            state.shell.toggle_launcher();
+            None
+        }
+        "control_center" => {
+            state.shell.toggle_control_center();
+            None
+        }
+        "settings" => {
+            state.shell.toggle_settings();
+            None
+        }
+        "perf" => {
+            state.shell.toggle_perf_hud();
+            None
+        }
+        "lock" => {
+            state.shell.lock();
+            None
+        }
+        "power" => {
+            state.shell.toggle_power_dialog();
+            None
+        }
+        "reload" => Some(ShellAction::ReloadConfig),
+        "quit" => Some(ShellAction::QuitCompositor),
+        other => {
+            warn!("Unknown custom [[bind]] action: '{other}'");
+            None
+        }
+    }
+}
+
 fn keysym_to_direction(sym: Keysym) -> Option<Direction> {
     match sym {
         Keysym::h | Keysym::H | Keysym::Left => Some(Direction::Left),
@@ -3273,4 +3754,18 @@ fn keysym_to_vt(sym: Keysym, raw: Keysym, ctrl_alt: bool) -> Option<i32> {
     } else {
         None
     }
+}
+
+fn next_idle_preset(cur: u32) -> u32 {
+    const PRESETS: [u32; 5] = [0, 300, 600, 900, 1800];
+    for (i, &p) in PRESETS.iter().enumerate() {
+        if cur <= p {
+            return if cur == p {
+                PRESETS[(i + 1) % PRESETS.len()]
+            } else {
+                p
+            };
+        }
+    }
+    0
 }

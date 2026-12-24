@@ -279,6 +279,7 @@ fn run_winit(
         let wsize = app.backend.window_size();
         let logical_w = (wsize.w as f64 / app.rt.output_scale) as f32;
         let logical_h = (wsize.h as f64 / app.rt.output_scale) as f32;
+        app.rt.check_idle_lock();
         animating = app.rt.tick(logical_w, logical_h);
 
         if app.rt.state.needs_redraw {
